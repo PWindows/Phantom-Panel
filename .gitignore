@@ -30,3 +30,11 @@ public/assets/manifest.json
 _ide_helper*
 /.phpstorm.meta.php
 /public/hot
+
+/.vs
+/.claude
+/.codex
+
+/database
+.env
+package-lock.json

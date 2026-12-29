@@ -38,6 +38,7 @@ return [
 
     'ip_address' => 'IP 位址',
     'ip_help' => '通常是您機器的公共 IP，除非您正在進行通訊埠轉發。',
+    'local_ip_warning' => '警告：使用本機 IP 位址意味著 Wings 必須與控制板在同一台主機上。',
     'alias_help' => '可選的顯示名稱，可幫助您記住這些是什麼。',
     'refresh' => '重新整理',
     'custom_ip' => '輸入自訂 IP',

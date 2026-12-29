@@ -95,6 +95,11 @@ class CreateNode extends CreateRecord
 
                             $ip = $get('ip');
 
+                            // Allow private/local IPs for self-hosted setups
+                            if (empty($ip)) {
+                                return false;
+                            }
+
                             return !is_ip($ip);
                         })
                         ->hintColor(function ($state, Get $get) {
@@ -129,6 +134,19 @@ class CreateNode extends CreateRecord
                                 return is_ip($ip) ? trans('admin/node.valid') . ': ' . $ip : trans('admin/node.invalid');
                             }
 
+                            return null;
+                        })
+                        ->hintIcon(TablerIcon::AlertTriangle)
+                        ->hint(function ($state) {
+                            if (in_array($state, ['127.0.0.1', 'localhost', '0.0.0.0'])) {
+                                return trans('admin/node.local_ip_warning');
+                            }
+                            return null;
+                        })
+                        ->hintColor(function ($state) {
+                            if (in_array($state, ['127.0.0.1', 'localhost', '0.0.0.0'])) {
+                                return 'warning';
+                            }
                             return null;
                         })
                         ->afterStateUpdated(function (Set $set, ?string $state) {
@@ -278,12 +296,12 @@ class CreateNode extends CreateRecord
                         ->suffix(config('panel.use_binary_prefix') ? 'MiB' : 'MB'),
                     TextInput::make('daemon_base')
                         ->label(trans('admin/node.daemon_base'))
-                        ->placeholder('/var/lib/pelican/volumes')
+                        ->placeholder('/var/lib/phantom/volumes')
+                        ->default('/var/lib/phantom/volumes')
                         ->hintIcon(TablerIcon::QuestionMark, trans('admin/node.daemon_base_help'))
                         ->columnSpan(1)
                         ->required()
-                        ->default('/var/lib/pelican/volumes')
-                        ->rule('regex:/^([\/][\d\w.\-\/]+)$/'),
+                        ->rule('regex:/^(\/[^\0]+|[A-Za-z]:\\\\[^\0]*)$/'),
                     TextInput::make('daemon_sftp')
                         ->columnSpan(1)
                         ->label(trans('admin/node.sftp_port'))
