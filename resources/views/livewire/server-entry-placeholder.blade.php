@@ -47,7 +47,8 @@
                     $cpuMax = \App\Enums\ServerResourceType::CPULimit->getResourceAmount($server) ?: 100;
                     $getState = fn() => $cpuCurrent;
                     $getMaxValue = fn() => $cpuMax;
-                    $getProgressLabel = fn () => $server->formatResource(App\Enums\ServerResourceType::CPU, 0) . ' / ' . $server->formatResource(App\Enums\ServerResourceType::CPULimit, 0);
+                    // Like the other bars, no live usage here: the placeholder must not wait on the daemon.
+                    $getProgressLabel = fn () => format_number($cpuCurrent, precision: 0) . '% / ' . $server->formatResource(App\Enums\ServerResourceType::CPULimit, 0);
                 @endphp
 
                 @include('livewire.columns.progress-bar-column', [
@@ -100,7 +101,7 @@
 
             <div class="hidden sm:block">
                 <p class="text-sm dark:text-gray-400">{{ trans('server/dashboard.network') }}</p>
-                <p class="text-md font-semibold">{{ $server->allocation?->address ?? trans('server/dashboard.none') }}</p>
+                <p class="text-md font-semibold">{{ $server->allocation?->display_address ?? trans('server/dashboard.none') }}</p>
             </div>
         </div>
     </div>

@@ -7,9 +7,11 @@ use App\Enums\ContainerStatus;
 use App\Enums\SubuserPermission;
 use App\Enums\TablerIcon;
 use App\Exceptions\Http\Server\ServerStateConflictException;
+use App\Extensions\Features\FeatureSchemaInterface;
 use App\Extensions\Features\FeatureService;
 use App\Filament\Server\Widgets\ServerConsole;
 use App\Filament\Server\Widgets\ServerCpuChart;
+use App\Filament\Server\Widgets\ServerDiskIoChart;
 use App\Filament\Server\Widgets\ServerMemoryChart;
 use App\Filament\Server\Widgets\ServerNetworkChart;
 use App\Filament\Server\Widgets\ServerOverview;
@@ -50,11 +52,17 @@ class Console extends Page
         /** @var Server $server */
         $server = Filament::getTenant();
 
+        // Until the websocket reports the state, use the last one it reported, so the power buttons don't start out as if the server was offline.
+        $cached = cache()->get("servers.$server->uuid.status");
+        if ($cached instanceof ContainerStatus) {
+            $this->status = $cached;
+        }
+
         try {
             $server->validateCurrentState();
         } catch (ServerStateConflictException $exception) {
             AlertBanner::make('server_conflict')
-                ->title('Warning')
+                ->title(trans('admin/log.warning'))
                 ->body($exception->getMessage())
                 ->warning()
                 ->send();
@@ -64,11 +72,22 @@ class Console extends Page
     public function boot(FeatureService $featureService): void
     {
         $this->featureService = $featureService;
+
         /** @var Server $server */
         $server = Filament::getTenant();
+
         foreach ($featureService->getActiveSchemas($server->egg->features) as $feature) {
+            if (!$this->canUseFeature($feature, $server)) {
+                continue;
+            }
+
             $this->cacheAction($feature->getAction());
         }
+    }
+
+    protected function canUseFeature(FeatureSchemaInterface $feature, Server $server): bool
+    {
+        return !$server->isInConflictState() && $feature->authorize(user(), $server);
     }
 
     #[On('mount-feature')]
@@ -79,6 +98,13 @@ class Console extends Page
 
         $feature = $this->featureService->get($feature);
         if (!$feature) {
+            return;
+        }
+
+        /** @var Server $server */
+        $server = Filament::getTenant();
+
+        if (!$this->canUseFeature($feature, $server)) {
             return;
         }
 
@@ -127,6 +153,7 @@ class Console extends Page
             ServerCpuChart::class,
             ServerMemoryChart::class,
             ServerNetworkChart::class,
+            ServerDiskIoChart::class,
         ]);
 
         $allWidgets = array_merge($allWidgets, static::$customWidgets[ConsoleWidgetPosition::Bottom->value] ?? []);
@@ -144,7 +171,7 @@ class Console extends Page
 
     public function getColumns(): int
     {
-        return 3;
+        return 2;
     }
 
     #[On('console-status')]
@@ -153,8 +180,8 @@ class Console extends Page
         /** @var Server $server */
         $server = Filament::getTenant();
 
-        if ($state) {
-            $this->status = ContainerStatus::from($state);
+        if ($state && ($status = ContainerStatus::tryFrom($state))) {
+            $this->status = $status;
             cache()->put("servers.$server->uuid.status", $this->status, now()->addSeconds(15));
         }
 

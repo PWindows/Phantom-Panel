@@ -49,6 +49,49 @@ class UpdateServerScheduleTest extends ClientApiIntegrationTestCase
     }
 
     /**
+     * Test that updating a schedule evaluates the cron in the schedule's timezone.
+     */
+    public function test_next_run_uses_schedule_timezone(): void
+    {
+        [$user, $server] = $this->generateTestAccount();
+
+        /** @var Schedule $schedule */
+        $schedule = Schedule::factory()->create(['server_id' => $server->id, 'timezone' => 'America/New_York']);
+        $data = array_merge($this->updateData, ['minute' => '0', 'hour' => '3']);
+
+        $this->actingAs($user)
+            ->postJson("/api/client/servers/{$server->uuid}/schedules/{$schedule->id}", $data)
+            ->assertOk();
+
+        $nextRun = $schedule->refresh()->next_run_at->timezone('America/New_York');
+
+        $this->assertSame('03:00', $nextRun->format('H:i'));
+        $this->assertSame('America/New_York', $schedule->timezone);
+    }
+
+    /**
+     * Test that the timezone of a schedule can be changed.
+     */
+    public function test_schedule_timezone_can_be_updated(): void
+    {
+        [$user, $server] = $this->generateTestAccount();
+
+        /** @var Schedule $schedule */
+        $schedule = Schedule::factory()->create(['server_id' => $server->id]);
+        $data = array_merge($this->updateData, ['minute' => '0', 'hour' => '3', 'timezone' => 'Asia/Tokyo']);
+
+        $this->actingAs($user)
+            ->postJson("/api/client/servers/{$server->uuid}/schedules/{$schedule->id}", $data)
+            ->assertOk()
+            ->assertJsonPath('attributes.timezone', 'Asia/Tokyo');
+
+        $schedule->refresh();
+
+        $this->assertSame('Asia/Tokyo', $schedule->timezone);
+        $this->assertSame('03:00', $schedule->next_run_at->timezone('Asia/Tokyo')->format('H:i'));
+    }
+
+    /**
      * Test that an error is returned if the schedule exists but does not belong to this
      * specific server instance.
      */

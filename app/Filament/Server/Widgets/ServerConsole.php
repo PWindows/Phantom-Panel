@@ -2,14 +2,15 @@
 
 namespace App\Filament\Server\Widgets;
 
+use App\Enums\ContainerStatus;
 use App\Enums\NodeJwtScope;
 use App\Enums\SubuserPermission;
 use App\Exceptions\Http\HttpForbiddenException;
 use App\Livewire\AlertBanner;
 use App\Models\Server;
-use App\Models\User;
 use App\Services\Nodes\NodeJWTService;
 use App\Services\Servers\GetUserPermissionsService;
+use Filament\Actions\Action;
 use Filament\Widgets\Widget;
 use Illuminate\Support\Arr;
 use Livewire\Attributes\On;
@@ -24,8 +25,6 @@ class ServerConsole extends Widget
     protected static bool $isLazy = false;
 
     public ?Server $server = null;
-
-    public ?User $user = null;
 
     /** @var string[] */
     #[Session(key: 'server.{server.id}.history')]
@@ -47,19 +46,23 @@ class ServerConsole extends Widget
 
     protected function getToken(): string
     {
-        throw_if(!$this->user || !$this->server || $this->user->cannot(SubuserPermission::WebsocketConnect, $this->server), new HttpForbiddenException('You do not have permission to connect to this server\'s websocket.'));
+        // Always sign for the authenticated user. Component state is replayable by any
+        // session that can reach this server, so it must not decide who the token is for.
+        $user = user();
 
-        $permissions = $this->getUserPermissionsService->handle($this->server, $this->user);
+        throw_if(!$user || !$this->server || $user->cannot(SubuserPermission::WebsocketConnect, $this->server), new HttpForbiddenException('You do not have permission to connect to this server\'s websocket.'));
+
+        $permissions = $this->getUserPermissionsService->handle($this->server, $user);
 
         return $this->nodeJWTService
             ->setExpiresAt(now()->addMinutes(10)->toImmutable())
             ->setScopes(NodeJwtScope::Websocket)
-            ->setUser($this->user)
+            ->setUser($user)
             ->setClaims([
                 'server_uuid' => $this->server->uuid,
                 'permissions' => $permissions,
             ])
-            ->handle($this->server->node, $this->user->id . $this->server->uuid)->toString();
+            ->handle($this->server->node, $user->id . $this->server->uuid)->toString();
     }
 
     protected function getSocket(): string
@@ -72,7 +75,7 @@ class ServerConsole extends Widget
 
     protected function authorizeSendCommand(): bool
     {
-        return $this->user->can(SubuserPermission::ControlConsole, $this->server);
+        return (bool) user()?->can(SubuserPermission::ControlConsole, $this->server);
     }
 
     protected function canSendCommand(): bool
@@ -112,20 +115,13 @@ class ServerConsole extends Widget
         $this->dispatch('sendAuthRequest', token: $this->getToken());
     }
 
-    #[On('store-stats')]
-    public function storeStats(string $data): void
+    // Without the old per-frame stats round trip nothing else re-renders this widget,
+    // so cache the new state here or the command input stays locked until a reload.
+    #[On('console-status')]
+    public function receivedConsoleStatus(?string $state = null): void
     {
-        $data = json_decode($data);
-
-        $timestamp = now()->getTimestamp();
-
-        foreach ($data as $key => $value) {
-            $cacheKey = "servers.{$this->server->id}.$key";
-            $cachedStats = cache()->get($cacheKey, []);
-
-            $cachedStats[$timestamp] = $value;
-
-            cache()->put($cacheKey, array_slice($cachedStats, -120), now()->addMinute());
+        if ($state && ($status = ContainerStatus::tryFrom($state))) {
+            cache()->put("servers.{$this->server->uuid}.status", $status, now()->addSeconds(15));
         }
     }
 
@@ -135,6 +131,12 @@ class ServerConsole extends Widget
         AlertBanner::make('websocket_error')
             ->title(trans('server/console.websocket_error.title'))
             ->body(trans('server/console.websocket_error.body'))
+            ->actions(fn () => user()->can('update', $this->server->node) ? [
+                Action::make('exclude_troubleshooting')
+                    ->label('Open troubleshooting guide')
+                    ->color('gray')
+                    ->url('https://pelican.dev/docs/troubleshooting/#wings-connection-issues', true),
+            ] : [])
             ->danger()
             ->send();
     }

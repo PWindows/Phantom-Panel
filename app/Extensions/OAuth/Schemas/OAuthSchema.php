@@ -28,8 +28,8 @@ abstract class OAuthSchema implements OAuthSchemaInterface
         $id = Str::upper($this->getId());
 
         return [
-            'client_id' => env("OAUTH_{$id}_CLIENT_ID"),
-            'client_secret' => env("OAUTH_{$id}_CLIENT_SECRET"),
+            'client_id' => config("extensions.OAUTH_{$id}_CLIENT_ID"),
+            'client_secret' => config("extensions.OAUTH_{$id}_CLIENT_SECRET"),
         ];
     }
 
@@ -42,23 +42,23 @@ abstract class OAuthSchema implements OAuthSchemaInterface
 
         return [
             TextInput::make("OAUTH_{$id}_CLIENT_ID")
-                ->label('Client ID')
-                ->placeholder('Client ID')
+                ->label(trans('admin/setting.oauth.client_id'))
+                ->placeholder(trans('admin/setting.oauth.client_id'))
                 ->columnSpan(2)
                 ->required()
                 ->password()
                 ->revealable()
                 ->autocomplete(false)
-                ->default(env("OAUTH_{$id}_CLIENT_ID")),
+                ->default(config("extensions.OAUTH_{$id}_CLIENT_ID")),
             TextInput::make("OAUTH_{$id}_CLIENT_SECRET")
-                ->label('Client Secret')
-                ->placeholder('Client Secret')
+                ->label(trans('admin/setting.oauth.client_secret'))
+                ->placeholder(trans('admin/setting.oauth.client_secret'))
                 ->columnSpan(2)
                 ->required()
                 ->password()
                 ->revealable()
                 ->autocomplete(false)
-                ->default(env("OAUTH_{$id}_CLIENT_SECRET")),
+                ->default(config("extensions.OAUTH_{$id}_CLIENT_SECRET")),
             Toggle::make("OAUTH_{$id}_SHOULD_CREATE_MISSING_USERS")
                 ->label(trans('admin/setting.oauth.create_missing_users'))
                 ->columnSpan(2)
@@ -69,7 +69,7 @@ abstract class OAuthSchema implements OAuthSchemaInterface
                 ->offColor('danger')
                 ->formatStateUsing(fn ($state) => (bool) $state)
                 ->afterStateUpdated(fn ($state, Set $set) => $set("OAUTH_{$id}_SHOULD_CREATE_MISSING_USERS", (bool) $state))
-                ->default(env("OAUTH_{$id}_SHOULD_CREATE_MISSING_USERS")),
+                ->default(config("extensions.OAUTH_{$id}_SHOULD_CREATE_MISSING_USERS")),
             Toggle::make("OAUTH_{$id}_SHOULD_LINK_MISSING_USERS")
                 ->label(trans('admin/setting.oauth.link_missing_users'))
                 ->columnSpan(2)
@@ -80,7 +80,7 @@ abstract class OAuthSchema implements OAuthSchemaInterface
                 ->offColor('danger')
                 ->formatStateUsing(fn ($state) => (bool) $state)
                 ->afterStateUpdated(fn ($state, Set $set) => $set("OAUTH_{$id}_SHOULD_LINK_MISSING_USERS", (bool) $state))
-                ->default(env("OAUTH_{$id}_SHOULD_LINK_MISSING_USERS")),
+                ->default(config("extensions.OAUTH_{$id}_SHOULD_LINK_MISSING_USERS")),
         ];
     }
 
@@ -120,20 +120,27 @@ abstract class OAuthSchema implements OAuthSchemaInterface
 
     public function isEnabled(): bool
     {
-        return env($this->getConfigKey(), false);
+        return (bool) config("extensions.{$this->getConfigKey()}", false);
     }
 
     public function shouldCreateMissingUser(OAuthUser $user): bool
     {
         $id = Str::upper($this->getId());
 
-        return env("OAUTH_{$id}_SHOULD_CREATE_MISSING_USERS", false);
+        return (bool) config("extensions.OAUTH_{$id}_SHOULD_CREATE_MISSING_USERS", false);
     }
 
     public function shouldLinkMissingUser(User $user, OAuthUser $oauthUser): bool
     {
         $id = Str::upper($this->getId());
 
-        return env("OAUTH_{$id}_SHOULD_LINK_MISSING_USERS", false);
+        return (bool) config("extensions.OAUTH_{$id}_SHOULD_LINK_MISSING_USERS", false);
+    }
+
+    public function isEmailVerified(OAuthUser $oauthUser): bool
+    {
+        // Read from the raw provider response: Socialite users have no __isset, so isset() on a property is always false.
+        // A missing flag means unverified. Providers that name it differently, or only hand out confirmed emails, override this.
+        return filter_var(data_get($oauthUser, 'email_verified'), FILTER_VALIDATE_BOOLEAN);
     }
 }

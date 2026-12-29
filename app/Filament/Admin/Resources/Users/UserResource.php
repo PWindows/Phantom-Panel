@@ -11,7 +11,7 @@ use App\Filament\Admin\Resources\Users\Pages\EditUser;
 use App\Filament\Admin\Resources\Users\Pages\ListUsers;
 use App\Filament\Admin\Resources\Users\Pages\ViewUser;
 use App\Filament\Admin\Resources\Users\RelationManagers\ServersRelationManager;
-use App\Models\ActivityLog;
+use App\Livewire\UserActivityTable;
 use App\Models\ApiKey;
 use App\Models\Role;
 use App\Models\User;
@@ -23,6 +23,7 @@ use App\Traits\Filament\CanCustomizeStaticTabs;
 use App\Traits\Filament\CanModifyForm;
 use App\Traits\Filament\CanModifyTable;
 use BackedEnum;
+use Closure;
 use DateTimeZone;
 use Exception;
 use Filament\Actions\Action;
@@ -45,9 +46,11 @@ use Filament\Resources\Pages\PageRegistration;
 use Filament\Resources\RelationManagers\RelationManager;
 use Filament\Resources\Resource;
 use Filament\Schemas\Components\Actions;
+use Filament\Schemas\Components\Livewire;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Tabs;
 use Filament\Schemas\Components\Tabs\Tab;
+use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;
 use Filament\Support\Colors\Color;
 use Filament\Tables\Columns\IconColumn;
@@ -57,7 +60,6 @@ use Filament\Tables\Table;
 use Illuminate\Auth\Events\PasswordResetLinkSent;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Password;
-use Illuminate\Support\HtmlString;
 use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
 
 class UserResource extends Resource
@@ -91,7 +93,11 @@ class UserResource extends Resource
 
     public static function getNavigationGroup(): ?string
     {
-        return user()?->getCustomization(CustomizationKey::TopNavigation) ? false : trans('admin/dashboard.user');
+        if (user()?->getCustomization(CustomizationKey::TopNavigation) === 'topbar') {
+            return null;
+        }
+
+        return trans('admin/dashboard.user');
     }
 
     public static function getNavigationBadge(): ?string
@@ -114,15 +120,17 @@ class UserResource extends Resource
                     ->defaultImageUrl(fn (User $user) => Filament::getUserAvatarUrl($user)),
                 TextColumn::make('username')
                     ->label(trans('admin/user.username'))
-                    ->searchable(),
+                    ->searchable()
+                    ->sortable(),
                 TextColumn::make('email')
                     ->label(trans('admin/user.email'))
-                    ->searchable(),
+                    ->searchable()
+                    ->sortable(),
                 IconColumn::make('mfa_email_enabled')
                     ->label(trans('profile.tabs.2fa'))
                     ->visibleFrom('lg')
                     ->icon(fn (User $user) => filled($user->mfa_app_secret) ? TablerIcon::Qrcode : ($user->mfa_email_enabled ? TablerIcon::Mail : TablerIcon::LockOpenOff))
-                    ->tooltip(fn (User $user) => filled($user->mfa_app_secret) ? 'App' : ($user->mfa_email_enabled ? 'E-Mail' : 'None')),
+                    ->tooltip(fn (User $user) => filled($user->mfa_app_secret) ? trans('profile.mfa.app') : ($user->mfa_email_enabled ? trans('profile.mfa.email') : trans('profile.mfa.none'))),
                 TextColumn::make('roles.name')
                     ->label(trans('admin/user.roles'))
                     ->badge()
@@ -148,7 +156,7 @@ class UserResource extends Resource
                     ->hiddenLabel()
                     ->icon(TablerIcon::UserPlus),
             ])
-            ->checkIfRecordIsSelectableUsing(fn (User $user) => user()?->id !== $user->id && !$user->servers_count);
+            ->checkIfRecordIsSelectableUsing(fn (User $user) => user()?->id !== $user->id && !$user->servers_count && user()?->can('delete', $user));
     }
 
     public static function defaultForm(Schema $schema): Schema
@@ -254,6 +262,7 @@ class UserResource extends Resource
                             'lg' => 1,
                         ]),
                     Section::make(trans('profile.tabs.customization'))
+                        ->key('customization', isInheritable: false)
                         ->collapsible()
                         ->columnSpanFull()
                         ->columns(2)
@@ -279,8 +288,11 @@ class UserResource extends Resource
                                 ->visible(fn (?User $user, FileUpload $fileUpload) => $user ? $fileUpload->getDisk()->exists($fileUpload->getDirectory() . '/' . $user->id . '.png') : false)
                                 ->columnSpanFull()
                                 ->avatar()
+                                ->acceptedFileTypes(['image/png'])
                                 ->directory('avatars')
                                 ->disk('public')
+                                ->getUploadedFileNameForStorageUsing(fn (User $user) => $user->id . '.png')
+                                ->preventFilePathTampering(allowFilePathUsing: fn (FileUpload $fileUpload, string $file, ?User $user) => $user && $file === $fileUpload->getDirectory() . '/' . $user->id . '.png')
                                 ->formatStateUsing(function (FileUpload $fileUpload, ?User $user) {
                                     if (!$user) {
                                         return null;
@@ -290,17 +302,23 @@ class UserResource extends Resource
                                         return $path;
                                     }
                                 })
-                                ->deleteUploadedFileUsing(function (FileUpload $fileUpload, $file) {
+                                ->deleteUploadedFileUsing(function (FileUpload $fileUpload, $file, ?User $user) {
                                     if ($file instanceof TemporaryUploadedFile) {
                                         return $file->delete();
                                     }
 
-                                    if ($fileUpload->getDisk()->exists($file)) {
-                                        return $fileUpload->getDisk()->delete($file);
+                                    if (!$user) {
+                                        return null;
+                                    }
+
+                                    $path = $fileUpload->getDirectory() . '/' . $user->id . '.png';
+                                    if ($fileUpload->getDisk()->exists($path)) {
+                                        return $fileUpload->getDisk()->delete($path);
                                     }
                                 }),
                         ]),
                     Section::make(trans('profile.tabs.oauth'))
+                        ->key('oauth', isInheritable: false)
                         ->visible(fn (?User $user) => $user)
                         ->collapsible()
                         ->columnSpanFull()
@@ -327,6 +345,7 @@ class UserResource extends Resource
                                     ->icon(TablerIcon::Unlink)
                                     ->requiresConfirmation()
                                     ->color($color)
+                                    ->disabled(fn () => !user()?->can('update', $user))
                                     ->action(function ($livewire) use ($oauthService, $user, $name, $schema) {
                                         $oauthService->unlinkUser($user, $schema);
                                         $livewire->form->fill($user->attributesToArray());
@@ -355,6 +374,13 @@ class UserResource extends Resource
                     CheckboxList::make('roles')
                         ->hidden(fn (?User $user) => $user && $user->isRootAdmin())
                         ->relationship('roles', 'name', fn (Builder $query) => $query->whereNot('id', Role::getRootAdmin()->id))
+                        ->disableOptionWhen(fn ($value) => !user()?->isRootAdmin() && !user()?->holdsPermissionsOf(Role::whereKey($value)->get()))
+                        // Checks the roles together, since leaving one out can lift a node limit
+                        ->rule(fn () => function (string $attribute, mixed $value, Closure $fail) {
+                            if (!user()?->canGrantRoles(Role::whereKey($value)->get())) {
+                                $fail(trans('admin/user.roles_exceed_own_access'));
+                            }
+                        })
                         ->saveRelationshipsUsing(fn (User $user, array $state) => $user->syncRoles(collect($state)->map(fn ($role) => Role::findById($role))))
                         ->dehydrated()
                         ->label(trans('admin/user.admin_roles'))
@@ -380,6 +406,7 @@ class UserResource extends Resource
                 ->icon(TablerIcon::Key)
                 ->schema([
                     Section::make(trans('profile.api_keys'))
+                        ->key('api_keys_section', isInheritable: false)
                         ->columnSpan(2)
                         ->schema([
                             Repeater::make('api_keys')
@@ -394,10 +421,12 @@ class UserResource extends Resource
                                         $key = $items[$arguments['item']] ?? null;
 
                                         if ($key) {
-                                            $apiKey = ApiKey::find($key['id']);
-                                            if ($apiKey?->exists()) {
+                                            $apiKey = $user?->apiKeys()->find($key['id'] ?? null);
+                                            if ($apiKey) {
                                                 $apiKey->delete();
 
+                                                // The audit:apiKey.delete row stays out of the owner's feed, so
+                                                // this is the one they see, same as deleting it themselves.
                                                 Activity::event('user:api-key.delete')
                                                     ->actor(user())
                                                     ->subject($user)
@@ -417,14 +446,16 @@ class UserResource extends Resource
                                         ->hiddenLabel()
                                         ->state(fn (ApiKey $key) => $key->memo),
                                 ])
-                                ->visible(fn (User $user) => $user->apiKeys()->exists()),
+                                ->visible(fn (?User $user) => $user?->apiKeys()->exists() ?? false),
 
                             TextEntry::make('no_api_keys')
                                 ->state(trans('profile.no_api_keys'))
                                 ->hiddenLabel()
-                                ->visible(fn (User $user) => !$user->apiKeys()->exists()),
+                                ->visible(fn (Get $get) => blank($get('api_keys'))),
                         ]),
-                    Section::make(trans('profile.ssh_keys'))->columnSpan(2)
+                    Section::make(trans('profile.ssh_keys'))
+                        ->key('ssh_keys_section', isInheritable: false)
+                        ->columnSpan(2)
                         ->schema([
                             Repeater::make('ssh_keys')
                                 ->hiddenLabel()
@@ -437,8 +468,8 @@ class UserResource extends Resource
                                         $items = $component->getState();
                                         $key = $items[$arguments['item']];
 
-                                        $sshKey = UserSSHKey::find($key['id'] ?? null);
-                                        if ($sshKey->exists()) {
+                                        $sshKey = $user->sshKeys()->find($key['id'] ?? null);
+                                        if ($sshKey) {
                                             $sshKey->delete();
 
                                             Activity::event('user:ssh-key.delete')
@@ -461,12 +492,12 @@ class UserResource extends Resource
                                         ->hiddenLabel()
                                         ->state(fn (UserSSHKey $key) => "SHA256:{$key->fingerprint}"),
                                 ])
-                                ->visible(fn (User $user) => $user->sshKeys()->exists()),
+                                ->visible(fn (?User $user) => $user?->sshKeys()->exists() ?? false),
 
                             TextEntry::make('no_ssh_keys')
                                 ->state(trans('profile.no_ssh_keys'))
                                 ->hiddenLabel()
-                                ->visible(fn (User $user) => !$user->sshKeys()->exists()),
+                                ->visible(fn (Get $get) => blank($get('ssh_keys'))),
                         ]),
                 ]),
             Tab::make('activity')
@@ -475,19 +506,7 @@ class UserResource extends Resource
                 ->label(trans('profile.tabs.activity'))
                 ->icon(TablerIcon::History)
                 ->schema([
-                    Repeater::make('activity')
-                        ->hiddenLabel()
-                        ->inlineLabel(false)
-                        ->deletable(false)
-                        ->addable(false)
-                        ->relationship(null, function (Builder $query) {
-                            $query->orderByDesc('timestamp');
-                        })
-                        ->schema([
-                            TextEntry::make('log')
-                                ->hiddenLabel()
-                                ->state(fn (ActivityLog $log) => new HtmlString($log->htmlable())),
-                        ]),
+                    Livewire::make(UserActivityTable::class, ['adminView' => true]),
                 ]),
         ];
     }

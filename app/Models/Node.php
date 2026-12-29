@@ -2,11 +2,14 @@
 
 namespace App\Models;
 
+use App\Casts\DaemonConfigCast;
 use App\Contracts\Validatable;
+use App\Enums\ServerTransferBatchStatus;
 use App\Exceptions\Service\HasActiveServersException;
 use App\Repositories\Daemon\DaemonSystemRepository;
 use App\Traits\HasValidation;
 use Exception;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -17,6 +20,7 @@ use Illuminate\Database\Eloquent\Relations\MorphToMany;
 use Illuminate\Notifications\DatabaseNotification;
 use Illuminate\Notifications\DatabaseNotificationCollection;
 use Illuminate\Notifications\Notifiable;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -36,6 +40,7 @@ use Symfony\Component\Yaml\Yaml;
  * @property int $daemon_listen
  * @property int $daemon_sftp
  * @property string $daemon_base
+ * @property array<string, mixed>|null $daemon_config
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  * @property int $upload_size
@@ -61,8 +66,13 @@ use Symfony\Component\Yaml\Yaml;
  * @property-read int|null $roles_count
  * @property-read Collection<int, Server> $servers
  * @property-read int|null $servers_count
+ * @property-read Collection<int, Backup> $backups
+ * @property-read int|null $backups_count
  * @property-read Collection<int, BackupHost> $backupHosts
  * @property-read int|null $backup_hosts_count
+ * @property-read int|null $servers_sum_memory
+ * @property-read int|null $servers_sum_disk
+ * @property-read int|null $servers_sum_cpu
  *
  * @method static \Database\Factories\NodeFactory factory($count = null, $state = [])
  * @method static \Illuminate\Database\Eloquent\Builder<static>|Node newModelQuery()
@@ -102,6 +112,11 @@ class Node extends Model implements Validatable
     use Notifiable;
 
     /**
+     * Stand-in for the daemon token when the configuration is rendered read-only.
+     */
+    public const REDACTED = '********';
+
+    /**
      * The resource name for this model when it is transformed into an
      * API representation using fractal. Also used as name for api key permissions.
      */
@@ -110,6 +125,54 @@ class Node extends Model implements Validatable
     public const DAEMON_TOKEN_ID_LENGTH = 16;
 
     public const DAEMON_TOKEN_LENGTH = 64;
+
+    /**
+     * Optional Wings config.yml keys that can be managed from the panel, mapped to the
+     * type they must be sent as. Only keys whose YAML name also matches the Go JSON
+     * binding in Wings are listed here, since Wings applies panel config updates by
+     * JSON unmarshalling them onto its current configuration.
+     *
+     * @var array<string, 'bool'|'int'|'float'|'string'|'list'>
+     */
+    public const DAEMON_CONFIG_KEYS = [
+        'debug' => 'bool',
+        'app_name' => 'string',
+        'allowed_origins' => 'list',
+        'allow_cors_private_network' => 'bool',
+        'api.trusted_proxies' => 'list',
+        'api.ssl.cert' => 'string',
+        'api.ssl.key' => 'string',
+        'api.remote_download.max_redirects' => 'int',
+        'remote_query.timeout' => 'int',
+        'system.timezone' => 'string',
+        'system.quotas.enabled' => 'bool',
+        'system.sftp.bind_address' => 'string',
+        'system.user.passwd.enable' => 'bool',
+        'system.machine_id.enable' => 'bool',
+        'docker.network.name' => 'string',
+        'docker.network.driver' => 'string',
+        'docker.network.interface' => 'string',
+        'docker.network.dns' => 'list',
+        'docker.network.ispn' => 'bool',
+        'docker.network.IPv6' => 'bool',
+        'docker.network.interfaces.v4.subnet' => 'string',
+        'docker.network.interfaces.v4.gateway' => 'string',
+        'docker.network.interfaces.v6.subnet' => 'string',
+        'docker.network.interfaces.v6.gateway' => 'string',
+        'docker.domainname' => 'string',
+        'docker.tmpfs_size' => 'int',
+        'docker.container_pid_limit' => 'int',
+        'docker.installer_limits.memory' => 'int',
+        'docker.installer_limits.cpu' => 'int',
+        'docker.overhead.override' => 'bool',
+        'docker.overhead.default_multiplier' => 'float',
+        'docker.use_performant_inspect' => 'bool',
+        'docker.system_ips' => 'list',
+        'docker.log_config.type' => 'string',
+        'throttles.enabled' => 'bool',
+        'throttles.lines' => 'int',
+        'throttles.line_reset_interval' => 'int',
+    ];
 
     /**
      * The attributes excluded from the model's JSON form.
@@ -124,7 +187,7 @@ class Node extends Model implements Validatable
         'fqdn', 'scheme', 'behind_proxy',
         'memory', 'memory_overallocate', 'disk',
         'disk_overallocate', 'cpu', 'cpu_overallocate',
-        'upload_size', 'daemon_base',
+        'upload_size', 'daemon_base', 'daemon_config',
         'daemon_sftp', 'daemon_sftp_alias', 'daemon_listen', 'daemon_connect',
         'description', 'maintenance_mode', 'tags',
     ];
@@ -151,7 +214,42 @@ class Node extends Model implements Validatable
         'maintenance_mode' => ['boolean'],
         'upload_size' => ['int', 'min:1'],
         'tags' => ['array'],
+        'daemon_config' => ['nullable', 'array'],
     ];
+
+    /**
+     * Adds a rule for each optional Wings config key, so values sent through the API are
+     * rejected when they can't be cast to the type Wings expects.
+     *
+     * @return array<array-key, string[]>
+     */
+    public static function getRules(): array
+    {
+        $rules = static::$validationRules;
+
+        foreach (self::DAEMON_CONFIG_KEYS as $path => $type) {
+            $rules["daemon_config.$path"] = match ($type) {
+                'bool' => ['nullable', 'boolean'],
+                'int' => ['nullable', 'integer', 'min:0'],
+                // The upper bound also rejects values like 1e309, which PHP reads as INF and can't encode as JSON.
+                'float' => ['nullable', 'numeric', 'min:0', 'max:100'],
+                'string' => ['nullable', 'string'],
+                'list' => ['nullable', 'array'],
+            };
+
+            if ($type === 'list') {
+                $rules["daemon_config.$path.*"] = ['nullable', 'string'];
+            }
+        }
+
+        // A custom certificate needs its matching key (and vice versa), otherwise Wings pairs it with the default path.
+        $rules['daemon_config.api.ssl.cert'][] = 'regex:/^\/[^\s]+$/';
+        $rules['daemon_config.api.ssl.cert'][] = 'required_with:daemon_config.api.ssl.key';
+        $rules['daemon_config.api.ssl.key'][] = 'regex:/^\/[^\s]+$/';
+        $rules['daemon_config.api.ssl.key'][] = 'required_with:daemon_config.api.ssl.cert';
+
+        return $rules;
+    }
 
     /**
      * Default values for specific columns that are generally not changed on base installs.
@@ -187,14 +285,9 @@ class Node extends Model implements Validatable
             'public' => 'boolean',
             'maintenance_mode' => 'boolean',
             'tags' => 'array',
+            'daemon_config' => DaemonConfigCast::class,
         ];
     }
-
-    public int $servers_sum_memory = 0;
-
-    public int $servers_sum_disk = 0;
-
-    public int $servers_sum_cpu = 0;
 
     protected static function booted(): void
     {
@@ -208,7 +301,18 @@ class Node extends Model implements Validatable
 
         static::deleting(function (self $node) {
             throw_if($node->servers()->count(), new HasActiveServersException(trans('exceptions.egg.delete_has_servers')));
+
+            // The batch would go with the node, and with it the restart of the servers it stopped.
+            throw_if($node->isInRunningTransferBatch(), new HasActiveServersException(trans('exceptions.node.in_transfer_batch')));
         });
+    }
+
+    public function isInRunningTransferBatch(): bool
+    {
+        return ServerTransferBatch::query()
+            ->where('status', ServerTransferBatchStatus::Running)
+            ->where(fn ($query) => $query->where('old_node', $this->id)->orWhere('new_node', $this->id))
+            ->exists();
     }
 
     /**
@@ -222,36 +326,46 @@ class Node extends Model implements Validatable
     /**
      * Returns the configuration as an array.
      *
+     * Pass $redacted to mask the daemon token, for read-only surfaces that show the
+     * config without granting the credential wings authenticates with.
+     *
      * @return array{
-     *     debug: bool,
-     *     uuid: string,
-     *     token_id: string,
+     *     debug?: bool,
+     *     uuid: string|null,
+     *     token_id: string|null,
      *     token: string,
      *     api: array{
      *         host: string,
      *         port: int,
      *         ssl: array{enabled: bool, cert: string, key: string},
-     *         upload_limit: int
+     *         upload_limit: int,
+     *         ...
      *     },
-     *     system: array{data: string, sftp: array{bind_port: int}},
-     *     allowed_mounts: string[],
+     *     system: array{data: string, sftp: array{bind_port: int, ...}, ...},
+     *     allowed_mounts: array<mixed>,
      *     remote: string,
+     *     ...
      * }
      */
-    public function getConfiguration(): array
+    public function getConfiguration(bool $redacted = false): array
     {
-        return [
-            'debug' => false,
+        $extras = $this->getDaemonConfigOverrides();
+
+        // Custom certificate paths replace the default Let's Encrypt paths the panel sends.
+        $sslCert = Arr::pull($extras, 'api.ssl.cert') ?? '/etc/letsencrypt/live/' . Str::lower($this->fqdn) . '/fullchain.pem';
+        $sslKey = Arr::pull($extras, 'api.ssl.key') ?? '/etc/letsencrypt/live/' . Str::lower($this->fqdn) . '/privkey.pem';
+
+        $base = [
             'uuid' => $this->uuid,
-            'token_id' => $this->daemon_token_id,
-            'token' => $this->daemon_token,
+            'token_id' => $redacted ? self::REDACTED : $this->daemon_token_id,
+            'token' => $redacted ? self::REDACTED : $this->daemon_token,
             'api' => [
                 'host' => '0.0.0.0',
                 'port' => $this->daemon_listen,
                 'ssl' => [
                     'enabled' => (!$this->behind_proxy && $this->scheme === 'https'),
-                    'cert' => '/etc/letsencrypt/live/' . Str::lower($this->fqdn) . '/fullchain.pem',
-                    'key' => '/etc/letsencrypt/live/' . Str::lower($this->fqdn) . '/privkey.pem',
+                    'cert' => $sslCert,
+                    'key' => $sslKey,
                 ],
                 'upload_limit' => $this->upload_size,
             ],
@@ -262,29 +376,128 @@ class Node extends Model implements Validatable
                 ],
             ],
             'allowed_mounts' => $this->mounts->pluck('source')->toArray(),
-            'remote' => config('app.url'),
+            'remote' => (string) config('app.url'),
         ];
+
+        // The keys the panel manages directly always win over the optional overrides.
+        return array_replace_recursive($extras, $base);
+    }
+
+    /**
+     * Returns the optional Wings config.yml keys set for this node, cast to the types
+     * Wings expects. Keys that are not set are omitted so Wings keeps its own value.
+     *
+     * @return array<string, mixed>
+     */
+    public function getDaemonConfigOverrides(): array
+    {
+        $config = $this->daemon_config ?? [];
+        $extras = [];
+
+        foreach (self::DAEMON_CONFIG_KEYS as $path => $type) {
+            $value = Arr::get($config, $path);
+
+            if (self::isEmptyDaemonConfigValue($value)) {
+                continue;
+            }
+
+            $value = match ($type) {
+                'bool' => filter_var($value, FILTER_VALIDATE_BOOLEAN),
+                'int' => (int) $value,
+                'float' => (float) $value,
+                'string' => (string) $value,
+                'list' => array_values(array_filter(Arr::wrap($value), fn ($item) => $item !== null && $item !== '')),
+            };
+
+            if ($value === []) {
+                continue;
+            }
+
+            Arr::set($extras, $path, $value);
+        }
+
+        return $extras;
+    }
+
+    /**
+     * Drops unknown and empty keys from the stored Wings overrides, so a form that
+     * submits every field as null does not count as a change to the node.
+     *
+     * @param  array<string, mixed>|null  $config
+     * @return array<string, mixed>|null
+     */
+    public static function normalizeDaemonConfig(?array $config): ?array
+    {
+        $normalized = [];
+
+        foreach (self::DAEMON_CONFIG_KEYS as $path => $type) {
+            $value = Arr::get($config ?? [], $path);
+
+            if ($type === 'list' && $value !== null) {
+                $value = array_values(array_filter(Arr::wrap($value), fn ($item) => $item !== null && $item !== ''));
+            }
+
+            if (self::isEmptyDaemonConfigValue($value)) {
+                continue;
+            }
+
+            if ($type === 'bool') {
+                $value = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+
+                if ($value === null) {
+                    continue;
+                }
+
+                $value = (int) $value;
+            }
+
+            Arr::set($normalized, $path, $value);
+        }
+
+        return $normalized ?: null;
+    }
+
+    private static function isEmptyDaemonConfigValue(mixed $value): bool
+    {
+        return $value === null || $value === '' || $value === [];
     }
 
     /**
      * Returns the configuration in Yaml format.
      */
-    public function getYamlConfiguration(): string
+    public function getYamlConfiguration(bool $redacted = false): string
     {
-        return Yaml::dump($this->getConfiguration(), 4, 2, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
+        return Yaml::dump($this->getConfiguration($redacted), 8, 2, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
     }
 
     /**
      * Returns the configuration in JSON format.
+     *
+     * @throws \JsonException
      */
     public function getJsonConfiguration(bool $pretty = false): string
     {
-        return json_encode($this->getConfiguration(), $pretty ? JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT : JSON_UNESCAPED_SLASHES);
+        return json_encode($this->getConfiguration(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | ($pretty ? JSON_PRETTY_PRINT : 0));
     }
 
     public function isUnderMaintenance(): bool
     {
         return $this->maintenance_mode;
+    }
+
+    /**
+     * Whether the daemon recently failed to answer a status request. While it is marked, status
+     * lookups for its servers skip the request, so a list of servers on a dead node waits for one
+     * timeout instead of one per server.
+     */
+    public function isUnreachable(): bool
+    {
+        return cache()->has("nodes.$this->id.unreachable");
+    }
+
+    public function markUnreachable(): void
+    {
+        cache()->put("nodes.$this->id.unreachable", true, now()->addSeconds(15));
     }
 
     public function mounts(): MorphToMany
@@ -300,6 +513,42 @@ class Node extends Model implements Validatable
     public function servers(): HasMany
     {
         return $this->hasMany(Server::class);
+    }
+
+    /**
+     * Gets the backups made on this node, including the ones kept after their
+     * server was deleted. Backups stored on a node move with their server when
+     * it is transferred.
+     *
+     * @return HasMany<Backup, $this>
+     */
+    public function backups(): HasMany
+    {
+        return $this->hasMany(Backup::class);
+    }
+
+    /**
+     * Gets the batches moving servers off this node.
+     *
+     * @return HasMany<ServerTransferBatch, $this>
+     */
+    public function transferBatches(): HasMany
+    {
+        return $this->hasMany(ServerTransferBatch::class, 'old_node');
+    }
+
+    /**
+     * Preload the server resource sums the application API reports for each node, so
+     * listing nodes doesn't run a query per node. NodeData reads and strips them.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
+     */
+    public function scopeWithAllocatedResources(Builder $query): Builder
+    {
+        return $query->withSum('servers as allocated_memory', 'memory')
+            ->withSum('servers as allocated_disk', 'disk')
+            ->withSum('servers as allocated_cpu', 'cpu');
     }
 
     /**
@@ -332,22 +581,25 @@ class Node extends Model implements Validatable
     public function isViable(int $memory, int $disk, int $cpu): bool
     {
         if ($this->memory > 0 && $this->memory_overallocate >= 0) {
+            $memorySum = $this->servers_sum_memory ?? $this->servers()->sum('memory');
             $memoryLimit = $this->memory * (1 + ($this->memory_overallocate / 100));
-            if ($this->servers_sum_memory + $memory > $memoryLimit) {
+            if ($memorySum + $memory > $memoryLimit) {
                 return false;
             }
         }
 
         if ($this->disk > 0 && $this->disk_overallocate >= 0) {
+            $diskSum = $this->servers_sum_disk ?? $this->servers()->sum('disk');
             $diskLimit = $this->disk * (1 + ($this->disk_overallocate / 100));
-            if ($this->servers_sum_disk + $disk > $diskLimit) {
+            if ($diskSum + $disk > $diskLimit) {
                 return false;
             }
         }
 
         if ($this->cpu > 0 && $this->cpu_overallocate >= 0) {
+            $cpuSum = $this->servers_sum_cpu ?? $this->servers()->sum('cpu');
             $cpuLimit = $this->cpu * (1 + ($this->cpu_overallocate / 100));
-            if ($this->servers_sum_cpu + $cpu > $cpuLimit) {
+            if ($cpuSum + $cpu > $cpuLimit) {
                 return false;
             }
         }
@@ -358,7 +610,9 @@ class Node extends Model implements Validatable
     /** @return array<mixed> */
     public function systemInformation(): array
     {
-        return cache()->remember("nodes.$this->id.system_information", now()->addSeconds(360), function () {
+        $key = "nodes.$this->id.system_information";
+
+        $information = cache()->flexible($key, [30, 360], function () {
             try {
                 return (new DaemonSystemRepository())
                     ->setNode($this)
@@ -377,6 +631,14 @@ class Node extends Model implements Validatable
                 return ['exception' => $message->toString()];
             }
         });
+
+        // A failure is only kept briefly, a node that was just set up or came back online shows up right away.
+        // The marker makes only the first read of a failure shorten it, later reads must not extend it again.
+        if (array_key_exists('exception', $information) && cache()->add("$key.failed", true, now()->addSeconds(5))) {
+            cache()->put($key, $information, now()->addSeconds(5));
+        }
+
+        return $information;
     }
 
     /** @return array{

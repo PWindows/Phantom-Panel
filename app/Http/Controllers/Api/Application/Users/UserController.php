@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Application\Users;
 
+use App\Data\Api\Application\UserData;
 use App\Exceptions\Model\DataValidationException;
 use App\Http\Controllers\Api\Application\ApplicationApiController;
 use App\Http\Requests\Api\Application\Users\AssignUserRolesRequest;
@@ -10,21 +11,20 @@ use App\Http\Requests\Api\Application\Users\GetUsersRequest;
 use App\Http\Requests\Api\Application\Users\StoreUserRequest;
 use App\Http\Requests\Api\Application\Users\UpdateUserRequest;
 use App\Models\Role;
+use App\Models\Server;
 use App\Models\User;
 use App\Services\Users\UserCreationService;
 use App\Services\Users\UserUpdateService;
-use App\Transformers\Api\Application\UserTransformer;
 use Dedoc\Scramble\Attributes\Group;
 use Exception;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Collection;
 use Spatie\QueryBuilder\QueryBuilder;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 
 #[Group('User', weight: 0)]
 class UserController extends ApplicationApiController
 {
-    /**
-     * UserController constructor.
-     */
     public function __construct(
         private UserCreationService $creationService,
         private UserUpdateService $updateService
@@ -43,13 +43,20 @@ class UserController extends ApplicationApiController
      */
     public function index(GetUsersRequest $request): array
     {
-        $users = QueryBuilder::for(User::class)
-            ->allowedFilters(['email', 'uuid', 'username', 'external_id'])
-            ->allowedSorts(['id', 'uuid'])
+        $includes = $this->readableIncludes(['servers' => Server::RESOURCE_NAME, 'roles' => Role::RESOURCE_NAME]);
+
+        // UserData reads the roles to report root_admin.
+        $users = QueryBuilder::for(User::query()->with(['roles', ...$includes]))
+            ->allowedFilters('email', 'uuid', 'username', 'external_id')
+            ->allowedSorts('id', 'uuid')
             ->paginate($request->query('per_page') ?? 50);
 
-        return $this->fractal->collection($users)
-            ->transformWith($this->getTransformer(UserTransformer::class))
+        if (in_array('servers', $includes)) {
+            Server::loadVariables($users->getCollection()->pluck('servers')->collapse());
+        }
+
+        return $this->response->collection($users)
+            ->transformWith(UserData::class)
             ->toArray();
     }
 
@@ -63,8 +70,8 @@ class UserController extends ApplicationApiController
      */
     public function view(GetUsersRequest $request, User $user): array
     {
-        return $this->fractal->item($user)
-            ->transformWith($this->getTransformer(UserTransformer::class))
+        return $this->response->item($user)
+            ->transformWith(UserData::class)
             ->toArray();
     }
 
@@ -87,8 +94,8 @@ class UserController extends ApplicationApiController
         $this->updateService->setUserLevel(User::USER_LEVEL_ADMIN);
         $user = $this->updateService->handle($user, $request->validated());
 
-        $response = $this->fractal->item($user)
-            ->transformWith($this->getTransformer(UserTransformer::class));
+        $response = $this->response->item($user)
+            ->transformWith(UserData::class);
 
         return $response->toArray();
     }
@@ -102,19 +109,18 @@ class UserController extends ApplicationApiController
      */
     public function assignRoles(AssignUserRolesRequest $request, User $user): array
     {
-        if (!$user->isRootAdmin()) {
-            $rootAdminId = Role::getRootAdmin()->id;
-            foreach ($request->input('roles') as $role) {
-                if ($role === $rootAdminId) {
-                    continue;
-                }
+        throw_if(
+            collect($request->input('roles'))->map(fn ($role) => (int) $role)->contains(Role::getRootAdmin()->id),
+            new AccessDeniedHttpException('The root admin role cannot be assigned via the application API.')
+        );
 
-                $user->assignRole($role);
-            }
-        }
+        $roles = Role::whereKey($request->input('roles'))->get();
+        $this->denyIfRolesExceedOwnAccess($request, $user->roles->merge($roles));
 
-        $response = $this->fractal->item($user)
-            ->transformWith($this->getTransformer(UserTransformer::class));
+        $user->assignRole($roles);
+
+        $response = $this->response->item($user)
+            ->transformWith(UserData::class);
 
         return $response->toArray();
     }
@@ -128,21 +134,27 @@ class UserController extends ApplicationApiController
      */
     public function removeRoles(AssignUserRolesRequest $request, User $user): array
     {
-        if (!$user->isRootAdmin()) {
-            $rootAdminId = Role::getRootAdmin()->id;
-            foreach ($request->input('roles') as $role) {
-                if ($role === $rootAdminId) {
-                    continue;
-                }
+        $roles = Role::whereKey($request->input('roles'))->get();
+        // Taking away a role can lift a node limit
+        $this->denyIfRolesExceedOwnAccess($request, $user->roles->diff($roles));
 
-                $user->removeRole($role);
-            }
+        foreach ($roles as $role) {
+            $user->removeRole($role);
         }
 
-        $response = $this->fractal->item($user)
-            ->transformWith($this->getTransformer(UserTransformer::class));
+        $response = $this->response->item($user)
+            ->transformWith(UserData::class);
 
         return $response->toArray();
+    }
+
+    /** @param  Collection<int, Role>  $roles  every role the user would hold afterwards */
+    private function denyIfRolesExceedOwnAccess(AssignUserRolesRequest $request, Collection $roles): void
+    {
+        throw_unless(
+            $request->user()->canGrantRoles($roles),
+            new AccessDeniedHttpException('You cannot give a user more access than you have yourself.')
+        );
     }
 
     /**
@@ -158,8 +170,8 @@ class UserController extends ApplicationApiController
     {
         $user = $this->creationService->handle($request->validated());
 
-        return $this->fractal->item($user)
-            ->transformWith($this->getTransformer(UserTransformer::class))
+        return $this->response->item($user)
+            ->transformWith(UserData::class)
             ->addMeta([
                 'resource' => route('api.application.users.view', [
                     'user' => $user->id,
@@ -175,12 +187,8 @@ class UserController extends ApplicationApiController
      */
     public function delete(DeleteUserRequest $request, User $user): JsonResponse
     {
-        if (!$user->isRootAdmin()) {
-            $user->delete();
+        $user->delete();
 
-            return new JsonResponse([], JsonResponse::HTTP_NO_CONTENT);
-        }
-
-        return new JsonResponse([], JsonResponse::HTTP_FORBIDDEN);
+        return new JsonResponse([], JsonResponse::HTTP_NO_CONTENT);
     }
 }

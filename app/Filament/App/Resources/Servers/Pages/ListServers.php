@@ -14,6 +14,7 @@ use App\Models\Server;
 use App\Repositories\Daemon\DaemonServerRepository;
 use App\Traits\Filament\CanCustomizeHeaderActions;
 use App\Traits\Filament\CanCustomizeHeaderWidgets;
+use App\Traits\Filament\PreloadsServerDaemonDetails;
 use Filament\Actions\Action;
 use Filament\Actions\ActionGroup;
 use Filament\Notifications\Notification;
@@ -35,6 +36,7 @@ class ListServers extends ListRecords
 {
     use CanCustomizeHeaderActions;
     use CanCustomizeHeaderWidgets;
+    use PreloadsServerDaemonDetails;
 
     public const WARNING_THRESHOLD = 0.7;
 
@@ -83,12 +85,12 @@ class ListServers extends ListRecords
                 ->grow()
                 ->searchable()
                 ->sortable(),
-            TextColumn::make('allocation.address')
+            TextColumn::make('allocation.display_address')
                 ->label('')
                 ->badge()
                 ->visibleFrom('md')
                 ->copyable()
-                ->state(fn (Server $server) => $server->allocation->address ?? 'None'),
+                ->state(fn (Server $server) => $server->allocation->display_address ?? 'None'),
             ProgressBarColumn::make('cpuUsage')
                 ->label('')
                 ->warningThresholdPercent(static::WARNING_THRESHOLD)
@@ -113,17 +115,40 @@ class ListServers extends ListRecords
         ];
     }
 
+    protected function usingGrid(): bool
+    {
+        return user()?->getCustomization(CustomizationKey::DashboardLayout) === 'grid';
+    }
+
+    public function getTablePerPageSessionKey(): string
+    {
+        // Grid and list offer different page options, so a session value cached in
+        // one layout must not bleed into (and get invalidated by) the other.
+        return parent::getTablePerPageSessionKey() . ($this->usingGrid() ? '_grid' : '_list');
+    }
+
     public function table(Table $table): Table
     {
         $baseQuery = user()?->accessibleServers();
 
-        $usingGrid = user()?->getCustomization(CustomizationKey::DashboardLayout) === 'grid';
+        $usingGrid = $this->usingGrid();
+
+        $pageOptions = $usingGrid ? [10, 20, 30, 40] : [10, 20, 50, 100];
+        $storedPerPage = (int) user()?->getCustomization(CustomizationKey::ServersPerPage);
+        $defaultPerPage = in_array($storedPerPage, $pageOptions, true) ? $storedPerPage : ($usingGrid ? 10 : 20);
 
         return $table
-            ->paginated($usingGrid ? [10, 20, 30, 40] : [10, 20, 50, 100])
-            ->defaultPaginationPageOption($usingGrid ? 10 : 20)
+            ->paginated($pageOptions)
+            ->defaultPaginationPageOption($defaultPerPage)
             ->query(fn () => $baseQuery)
-            ->poll('15s')
+            // Grid cards are lazy components that reload these on hydrate, so only list mode gets transfer and the viewer's subuser.
+            ->modifyQueryUsing(fn (Builder $query) => $query->with($usingGrid ? ['egg', 'node'] : [
+                'egg',
+                'node',
+                'transfer',
+                'subusers' => fn ($query) => $query->where('user_id', user()?->id),
+            ]))
+            ->poll($usingGrid ? null : '15s')
             ->columns($usingGrid ? $this->gridColumns() : $this->tableColumns())
             ->recordUrl(!$usingGrid ? (fn (Server $server) => Console::getUrl(panel: 'server', tenant: $server)) : null)
             ->recordActions(!$usingGrid ? static::getPowerActionGroup() : [])
@@ -131,7 +156,7 @@ class ListServers extends ListRecords
             ->contentGrid($usingGrid ? ['default' => 1, 'md' => 2] : null)
             ->emptyStateIcon(TablerIcon::BrandDocker)
             ->emptyStateDescription('')
-            ->emptyStateHeading(fn () => $this->activeTab === 'my' ? trans('server/dashboard.empty_own') : trans('server/dashboard.empty_other'))
+            ->emptyStateHeading(fn () => $this->showingOwnServers() ? trans('server/dashboard.empty_own') : trans('server/dashboard.empty_other'))
             ->persistFiltersInSession()
             ->filters([
                 SelectFilter::make('egg')
@@ -141,9 +166,15 @@ class ListServers extends ListRecords
                 SelectFilter::make('owner')
                     ->relationship('user', 'username', fn (Builder $query) => $query->whereIn('id', $baseQuery->pluck('owner_id')))
                     ->searchable()
-                    ->hidden(fn () => $this->activeTab === 'my')
+                    ->hidden(fn () => $this->showingOwnServers())
                     ->preload(),
             ]);
+    }
+
+    protected function shouldPreloadDaemonDetails(): bool
+    {
+        // Grid cards are separate Livewire components that each fetch only their own server.
+        return !$this->usingGrid();
     }
 
     public function updatedActiveTab(): void
@@ -151,11 +182,35 @@ class ListServers extends ListRecords
         $this->resetTable();
     }
 
+    public function updatedTableRecordsPerPage(): void
+    {
+        parent::updatedTableRecordsPerPage();
+
+        // Livewire delivers the <select> value as a numeric string, and the
+        // client can send anything, so only persist a currently offered option.
+        $perPage = (int) $this->getTableRecordsPerPage();
+
+        if (!in_array($perPage, $this->getTable()->getPaginationPageOptions(), true)) {
+            return;
+        }
+
+        user()?->setCustomization(CustomizationKey::ServersPerPage, $perPage);
+    }
+
+    private function showingOwnServers(): bool
+    {
+        return $this->getCachedTabs() === [] || $this->activeTab === 'my';
+    }
+
     public function getTabs(): array
     {
         $all = user()?->accessibleServers();
         $my = (clone $all)->where('owner_id', user()?->id);
         $other = (clone $all)->whereNot('owner_id', user()?->id);
+
+        if (!$other->exists()) {
+            return [];
+        }
 
         return [
             'my' => Tab::make('my')
@@ -219,6 +274,11 @@ class ListServers extends ListRecords
     #[On('powerAction')]
     public function powerAction(Server $server, string $action): void
     {
+        $permission = SubuserPermission::fromPowerSignal($action) ?? abort(422);
+
+        abort_unless(user()?->can($permission, $server), 403);
+        abort_if($server->isInConflictState(), 403);
+
         try {
             $this->daemonServerRepository->setServer($server)->power($action);
 
@@ -228,7 +288,7 @@ class ListServers extends ListRecords
                 ->success()
                 ->send();
 
-            cache()->forget("servers.$server->uuid.status");
+            $server->forgetStatus();
 
             $this->redirect(self::getUrl(['tab' => $this->activeTab]));
         } catch (ConnectionException) {
@@ -248,21 +308,21 @@ class ListServers extends ListRecords
                 ->icon(TablerIcon::PlayerPlayFilled)
                 ->authorize(fn (Server $server) => user()?->can(SubuserPermission::ControlStart, $server))
                 ->visible(fn (Server $server) => $server->retrieveStatus()->isStartable())
-                ->dispatch('powerAction', fn (Server $server) => ['server' => $server, 'action' => 'start']),
+                ->dispatch('powerAction', fn (Server $server) => ['server' => $server->id, 'action' => 'start']),
             Action::make('restart')
                 ->label(trans('server/console.power_actions.restart'))
                 ->color('gray')
                 ->icon(TablerIcon::Reload)
                 ->authorize(fn (Server $server) => user()?->can(SubuserPermission::ControlRestart, $server))
                 ->visible(fn (Server $server) => $server->retrieveStatus()->isRestartable())
-                ->dispatch('powerAction', fn (Server $server) => ['server' => $server, 'action' => 'restart']),
+                ->dispatch('powerAction', fn (Server $server) => ['server' => $server->id, 'action' => 'restart']),
             Action::make('stop')
                 ->label(trans('server/console.power_actions.stop'))
                 ->color('danger')
                 ->icon(TablerIcon::PlayerStopFilled)
                 ->authorize(fn (Server $server) => user()?->can(SubuserPermission::ControlStop, $server))
                 ->visible(fn (Server $server) => $server->retrieveStatus()->isStoppable() && !$server->retrieveStatus()->isKillable())
-                ->dispatch('powerAction', fn (Server $server) => ['server' => $server, 'action' => 'stop']),
+                ->dispatch('powerAction', fn (Server $server) => ['server' => $server->id, 'action' => 'stop']),
             Action::make('kill')
                 ->label(trans('server/console.power_actions.kill'))
                 ->color('danger')
@@ -270,7 +330,7 @@ class ListServers extends ListRecords
                 ->tooltip(trans('server/console.power_actions.kill_tooltip'))
                 ->authorize(fn (Server $server) => user()?->can(SubuserPermission::ControlStop, $server))
                 ->visible(fn (Server $server) => $server->retrieveStatus()->isKillable())
-                ->dispatch('powerAction', fn (Server $server) => ['server' => $server, 'action' => 'kill']),
+                ->dispatch('powerAction', fn (Server $server) => ['server' => $server->id, 'action' => 'kill']),
         ])
             ->icon(TablerIcon::Power)
             ->color('primary')

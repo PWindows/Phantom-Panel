@@ -16,7 +16,9 @@ use Filament\Actions\Action;
 use Filament\Actions\ActionGroup;
 use Filament\Actions\DeleteAction;
 use Filament\Facades\Filament;
+use Filament\Notifications\Notification;
 use Filament\Resources\Pages\EditRecord;
+use Livewire\Attributes\On;
 
 class EditSchedule extends EditRecord
 {
@@ -37,12 +39,14 @@ class EditSchedule extends EditRecord
 
     protected function mutateFormDataBeforeSave(array $data): array
     {
+        $data['timezone'] = user()->timezone ?? 'UTC';
         $data['next_run_at'] = ScheduleResource::getNextRun(
             $data['cron_minute'],
             $data['cron_hour'],
             $data['cron_day_of_month'],
             $data['cron_month'],
-            $data['cron_day_of_week']
+            $data['cron_day_of_week'],
+            $data['timezone']
         );
 
         return $data;
@@ -66,12 +70,25 @@ class EditSchedule extends EditRecord
                 ->color(fn (Schedule $schedule) => $schedule->tasks->count() === 0 || $schedule->status === ScheduleStatus::Processing ? 'warning' : 'primary')
                 ->disabled(fn (Schedule $schedule) => $schedule->tasks->count() === 0 || $schedule->status === ScheduleStatus::Processing)
                 ->action(function (ProcessScheduleService $service, Schedule $schedule) {
-                    $service->handle($schedule, true);
+                    $started = $service->handle($schedule, true);
 
                     Activity::event('server:schedule.execute')
                         ->subject($schedule)
                         ->property('name', $schedule->name)
                         ->log();
+
+                    if ($started) {
+                        Notification::make()
+                            ->title(trans('server/schedule.run_now_started'))
+                            ->success()
+                            ->send();
+                    } else {
+                        Notification::make()
+                            ->title(trans('server/schedule.run_now_skipped'))
+                            ->body(trans('server/schedule.run_now_skipped_body'))
+                            ->warning()
+                            ->send();
+                    }
 
                     $this->fillForm();
                 }),
@@ -83,6 +100,16 @@ class EditSchedule extends EditRecord
                 ->icon(TablerIcon::DeviceFloppy)
                 ->tooltip(trans('server/schedule.save')),
         ];
+    }
+
+    /**
+     * The tasks are managed by the relation manager, a separate component, so the
+     * header actions that depend on them have to be told when the tasks change.
+     */
+    #[On('schedule-tasks-updated')]
+    public function refreshTasks(): void
+    {
+        $this->record->unsetRelation('tasks');
     }
 
     public function getBreadcrumbs(): array

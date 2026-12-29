@@ -3,6 +3,7 @@
 namespace App\Filament\Admin\Resources\Servers\RelationManagers;
 
 use App\Enums\TablerIcon;
+use App\Filament\Admin\Resources\Servers\Pages\EditServer;
 use App\Filament\Components\Actions\RotateDatabasePasswordAction;
 use App\Filament\Components\Tables\Columns\DateTimeColumn;
 use App\Models\Database;
@@ -10,6 +11,8 @@ use App\Models\DatabaseHost;
 use App\Models\Server;
 use App\Services\Databases\DatabaseManagementService;
 use App\Services\Servers\RandomWordService;
+use App\Traits\Filament\AuthorizesOwnerRecord;
+use BackedEnum;
 use Exception;
 use Filament\Actions\CreateAction;
 use Filament\Actions\DeleteAction;
@@ -22,13 +25,18 @@ use Filament\Schemas\Schema;
 use Filament\Support\Exceptions\Halt;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
 
 /**
  * @method Server getOwnerRecord()
  */
 class DatabasesRelationManager extends RelationManager
 {
+    use AuthorizesOwnerRecord;
+
     protected static string $relationship = 'databases';
+
+    protected static string|BackedEnum|null $icon = TablerIcon::Database;
 
     public function form(Schema $schema): Schema
     {
@@ -42,7 +50,8 @@ class DatabasesRelationManager extends RelationManager
                     ->label(trans('admin/databasehost.table.password'))
                     ->password()
                     ->revealable()
-                    ->hintAction(RotateDatabasePasswordAction::make())
+                    ->hintAction(RotateDatabasePasswordAction::make()
+                        ->hidden(fn () => $this->isReadOnly()))
                     ->formatStateUsing(fn (Database $database) => $database->password),
                 TextInput::make('remote')
                     ->label(trans('admin/databasehost.table.remote'))
@@ -61,9 +70,12 @@ class DatabasesRelationManager extends RelationManager
 
     public function table(Table $table): Table
     {
+        $noHosts = fn () => once(fn () => !DatabaseHost::query()->exists());
+
         return $table
-            ->heading('')
+            ->heading(null)
             ->recordTitleAttribute('database')
+            ->modifyQueryUsing(fn (Builder $query) => $query->with(['server.node']))
             ->columns([
                 TextColumn::make('database'),
                 TextColumn::make('username')
@@ -72,7 +84,7 @@ class DatabasesRelationManager extends RelationManager
                     ->label(trans('admin/databasehost.table.remote'))
                     ->formatStateUsing(fn (Database $record) => $record->remote === '%' ? trans('admin/databasehost.anywhere'). ' ( % )' : $record->remote),
                 TextColumn::make('server.name')
-                    ->url(fn (Database $database) => route('filament.admin.resources.servers.edit', ['record' => $database->server_id])),
+                    ->url(fn (Database $database) => user()?->can('update', $database->server) ? EditServer::getUrl(['record' => $database->server]) : null),
                 TextColumn::make('max_connections')
                     ->label(trans('admin/databasehost.table.max_connections'))
                     ->formatStateUsing(fn ($record) => $record->max_connections ?: trans('admin/databasehost.unlimited')),
@@ -84,6 +96,7 @@ class DatabasesRelationManager extends RelationManager
                 ViewAction::make()
                     ->color('primary'),
                 DeleteAction::make()
+                    ->hidden(fn () => $this->isReadOnly())
                     ->successNotificationTitle(null)
                     ->using(function (Database $database, DatabaseManagementService $service) {
                         try {
@@ -105,11 +118,13 @@ class DatabasesRelationManager extends RelationManager
             ])
             ->toolbarActions([
                 CreateAction::make()
+                    ->hidden(fn () => $this->isReadOnly())
                     ->hiddenLabel()
-                    ->disabled(fn () => DatabaseHost::count() < 1)
-                    ->tooltip(fn () => DatabaseHost::count() < 1 ? trans('admin/server.no_db_hosts') : trans('admin/server.create_database'))
-                    ->color(fn () => DatabaseHost::count() < 1 ? 'danger' : 'primary')
-                    ->icon(fn () => DatabaseHost::count() < 1 ? TablerIcon::DatabaseX : TablerIcon::DatabasePlus)
+                    ->disabled($noHosts)
+                    ->tooltip(fn () => $noHosts() ? trans('admin/server.no_db_hosts') : trans('admin/server.create_database'))
+                    ->color(fn () => $noHosts() ? 'danger' : 'primary')
+                    ->icon(fn () => $noHosts() ? TablerIcon::DatabaseX : TablerIcon::DatabasePlus)
+
                     ->createAnother(false)
                     ->action(function (array $data, DatabaseManagementService $service, RandomWordService $randomWordService) {
                         $data['database'] ??= $randomWordService->word() . random_int(1, 420);

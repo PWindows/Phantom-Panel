@@ -2,9 +2,12 @@
 
 namespace App\Filament\Admin\Resources\DatabaseHosts\RelationManagers;
 
+use App\Filament\Admin\Resources\Servers\Pages\EditServer;
 use App\Filament\Components\Actions\RotateDatabasePasswordAction;
 use App\Filament\Components\Tables\Columns\DateTimeColumn;
 use App\Models\Database;
+use App\Services\Databases\DatabaseManagementService;
+use App\Traits\Filament\AuthorizesOwnerRecord;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\ViewAction;
 use Filament\Forms\Components\TextInput;
@@ -12,9 +15,12 @@ use Filament\Resources\RelationManagers\RelationManager;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
 
 class DatabasesRelationManager extends RelationManager
 {
+    use AuthorizesOwnerRecord;
+
     protected static string $relationship = 'databases';
 
     public function form(Schema $schema): Schema
@@ -50,7 +56,10 @@ class DatabasesRelationManager extends RelationManager
     {
         return $table
             ->recordTitleAttribute('database')
-            ->heading('')
+            ->heading(null)
+            // A host can hold the databases of servers on every node, a node-restricted
+            // admin only sees those of their nodes.
+            ->modifyQueryUsing(fn (Builder $query) => $query->whereIn('databases.id', Database::query()->accessibleBy(user())->select('databases.id'))->with(['server.node']))
             ->columns([
                 TextColumn::make('database'),
                 TextColumn::make('username')
@@ -59,7 +68,7 @@ class DatabasesRelationManager extends RelationManager
                     ->label(trans('admin/databasehost.table.remote'))
                     ->formatStateUsing(fn (Database $record) => $record->remote === '%' ? trans('admin/databasehost.anywhere'). ' ( % )' : $record->remote),
                 TextColumn::make('server.name')
-                    ->url(fn (Database $database) => route('filament.admin.resources.servers.edit', ['record' => $database->server_id])),
+                    ->url(fn (Database $database) => user()?->can('update', $database->server) ? EditServer::getUrl(['record' => $database->server]) : null),
                 TextColumn::make('max_connections')
                     ->label(trans('admin/databasehost.table.max_connections'))
                     ->formatStateUsing(fn ($record) => $record->max_connections ?: trans('server/database.unlimited')),
@@ -70,7 +79,10 @@ class DatabasesRelationManager extends RelationManager
             ->recordActions([
                 ViewAction::make()
                     ->color('primary'),
-                DeleteAction::make(),
+                // Through the service so the database and user are dropped on the host
+                // too, and the delete is logged as server:database.delete.
+                DeleteAction::make()
+                    ->using(fn (Database $database, DatabaseManagementService $service) => $service->delete($database)),
             ]);
     }
 }

@@ -6,6 +6,7 @@ use App\Models\Server;
 use App\Services\Eggs\EggConfigurationService;
 use App\Services\Servers\ServerConfigurationStructureService;
 use Illuminate\Container\Container;
+use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\ResourceCollection;
 
 class ServerConfigurationCollection extends ResourceCollection
@@ -18,7 +19,7 @@ class ServerConfigurationCollection extends ResourceCollection
      *
      * @return array<array{uuid: string, }>
      */
-    public function toArray($request): array
+    public function toArray(Request $request): array
     {
         /** @var EggConfigurationService $egg */
         $egg = Container::getInstance()->make(EggConfigurationService::class);
@@ -27,10 +28,12 @@ class ServerConfigurationCollection extends ResourceCollection
         $configuration = Container::getInstance()->make(ServerConfigurationStructureService::class);
 
         return $this->collection->map(function (Server $server) use ($configuration, $egg) {
+            $settings = $configuration->handle($server);
+
             return [
                 'uuid' => $server->uuid,
-                'settings' => $configuration->handle($server),
-                'process_configuration' => $egg->handle($server),
+                'settings' => $settings,
+                'process_configuration' => $egg->handle($server, $settings),
             ];
         })->toArray();
     }

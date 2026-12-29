@@ -2,10 +2,12 @@
 
 namespace App\Http\Controllers\Api\Client\Servers;
 
+use App\Data\Api\Client\TaskData;
 use App\Enums\SubuserPermission;
 use App\Exceptions\Http\HttpForbiddenException;
 use App\Exceptions\Model\DataValidationException;
 use App\Exceptions\Service\ServiceLimitExceededException;
+use App\Extensions\Tasks\TaskService;
 use App\Facades\Activity;
 use App\Http\Controllers\Api\Client\ClientApiController;
 use App\Http\Requests\Api\Client\ClientApiRequest;
@@ -13,7 +15,6 @@ use App\Http\Requests\Api\Client\Servers\Schedules\StoreTaskRequest;
 use App\Models\Schedule;
 use App\Models\Server;
 use App\Models\Task;
-use App\Transformers\Api\Client\TaskTransformer;
 use Dedoc\Scramble\Attributes\Group;
 use Exception;
 use Illuminate\Database\ConnectionInterface;
@@ -24,11 +25,9 @@ use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 #[Group('Server - Schedule', weight: 1)]
 class ScheduleTaskController extends ClientApiController
 {
-    /**
-     * ScheduleTaskController constructor.
-     */
     public function __construct(
         private ConnectionInterface $connection,
+        private TaskService $taskService,
     ) {
         parent::__construct();
     }
@@ -49,6 +48,8 @@ class ScheduleTaskController extends ClientApiController
         throw_if($schedule->tasks()->count() >= $limit, new ServiceLimitExceededException("Schedules may not have more than $limit tasks associated with them. Creating this task would put this schedule over the limit."));
 
         throw_if($server->backup_limit === 0 && $request->action === 'backup', new HttpForbiddenException("A backup task cannot be created when the server's backup limit is set to 0."));
+
+        $this->authorizeTask($request, $schedule);
 
         /** @var Task|null $lastTask */
         $lastTask = $schedule->tasks()->orderByDesc('sequence_id')->first();
@@ -89,8 +90,8 @@ class ScheduleTaskController extends ClientApiController
             ->property(['name' => $schedule->name, 'action' => $task->action, 'payload' => $task->payload])
             ->log();
 
-        return $this->fractal->item($task)
-            ->transformWith($this->getTransformer(TaskTransformer::class))
+        return $this->response->item($task)
+            ->transformWith(TaskData::class)
             ->toArray();
     }
 
@@ -108,6 +109,8 @@ class ScheduleTaskController extends ClientApiController
         throw_if($schedule->id !== $task->schedule_id || $server->id !== $schedule->server_id, new NotFoundHttpException());
 
         throw_if($server->backup_limit === 0 && $request->action === 'backup', new HttpForbiddenException("A backup task cannot be created when the server's backup limit is set to 0."));
+
+        $this->authorizeTask($request, $schedule);
 
         $this->connection->transaction(function () use ($request, $schedule, $task) {
             $sequenceId = $request->integer('sequence_id', $task->sequence_id);
@@ -143,8 +146,8 @@ class ScheduleTaskController extends ClientApiController
             ->property(['name' => $schedule->name, 'action' => $task->action, 'payload' => $task->payload])
             ->log();
 
-        return $this->fractal->item($task->refresh())
-            ->transformWith($this->getTransformer(TaskTransformer::class))
+        return $this->response->item($task->refresh())
+            ->transformWith(TaskData::class)
             ->toArray();
     }
 
@@ -170,5 +173,15 @@ class ScheduleTaskController extends ClientApiController
         Activity::event('server:task.delete')->subject($schedule, $task)->property('name', $schedule->name)->log();
 
         return new JsonResponse(null, Response::HTTP_NO_CONTENT);
+    }
+
+    /**
+     * Ensure the user has the permissions required by the task action they are trying to save.
+     */
+    private function authorizeTask(StoreTaskRequest $request, Schedule $schedule): void
+    {
+        $taskSchema = $this->taskService->get($request->input('action'));
+
+        throw_unless($taskSchema?->canCreate($schedule, $request->user(), $request->input('payload')), new HttpForbiddenException(trans('server/schedule.tasks.no_permission')));
     }
 }

@@ -3,6 +3,7 @@
 namespace App\Filament\Server\Resources\Backups;
 
 use App\Enums\BackupStatus;
+use App\Enums\ResourceLimit;
 use App\Enums\ServerState;
 use App\Enums\SubuserPermission;
 use App\Enums\TablerIcon;
@@ -17,12 +18,14 @@ use App\Repositories\Daemon\DaemonBackupRepository;
 use App\Services\Backups\DeleteBackupService;
 use App\Services\Backups\DownloadLinkService;
 use App\Services\Backups\InitiateBackupService;
+use App\Services\Backups\ServerRestoreService;
 use App\Traits\Filament\BlockAccessInConflict;
 use App\Traits\Filament\CanCustomizePages;
 use App\Traits\Filament\CanCustomizeRelations;
 use App\Traits\Filament\CanModifyForm;
 use App\Traits\Filament\CanModifyTable;
 use App\Traits\Filament\HasLimitBadge;
+use App\Traits\Filament\ThrottlesServerResources;
 use BackedEnum;
 use Filament\Actions\Action;
 use Filament\Actions\ActionGroup;
@@ -42,7 +45,9 @@ use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
+use Livewire\Component;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Throwable;
 
@@ -54,6 +59,7 @@ class BackupResource extends Resource
     use CanModifyForm;
     use CanModifyTable;
     use HasLimitBadge;
+    use ThrottlesServerResources;
 
     protected static ?string $model = Backup::class;
 
@@ -93,6 +99,11 @@ class BackupResource extends Resource
                     ->label(trans('server/backup.actions.create.locked'))
                     ->helperText(trans('server/backup.actions.create.lock_helper'))
                     ->columnSpanFull(),
+                Toggle::make('include_config')
+                    ->label(trans('server/backup.actions.create.include_config'))
+                    ->helperText(trans('server/backup.actions.create.include_config_helper'))
+                    ->default(true)
+                    ->columnSpanFull(),
             ]);
     }
 
@@ -106,6 +117,8 @@ class BackupResource extends Resource
         $server = Filament::getTenant();
 
         return $table
+            // Wings reports a backup as done in the background, so keep checking while one runs.
+            ->poll(fn () => $server->backups()->whereNull('completed_at')->exists() ? '5s' : null)
             ->columns([
                 TextColumn::make('name')
                     ->label(trans('server/backup.actions.create.name'))
@@ -185,7 +198,9 @@ class BackupResource extends Resource
                             Checkbox::make('truncate')
                                 ->label(trans('server/backup.actions.restore.delete_all')),
                         ])
-                        ->action(function (Backup $backup, $data, DaemonBackupRepository $daemonRepository, DownloadLinkService $downloadLinkService) use ($server) {
+                        ->action(function (Backup $backup, $data, DaemonBackupRepository $daemonRepository, DownloadLinkService $downloadLinkService, ServerRestoreService $restoreService) use ($server) {
+                            static::throttle(ResourceLimit::BackupRestore, $server);
+
                             if (!is_null($server->status)) {
                                 return Notification::make()
                                     ->title(trans('server/backup.actions.restore.notification_fail'))
@@ -194,7 +209,7 @@ class BackupResource extends Resource
                                     ->send();
                             }
 
-                            if (!$backup->is_successful && is_null($backup->completed_at)) {
+                            if ($backup->status !== BackupStatus::Successful) {
                                 return Notification::make()
                                     ->title(trans('server/backup.actions.restore.notification_fail'))
                                     ->body(trans('server/backup.actions.restore.notification_fail_body_2'))
@@ -206,15 +221,42 @@ class BackupResource extends Resource
                                 ->subject($backup)
                                 ->property(['name' => $backup->name, 'truncate' => $data['truncate']]);
 
-                            $log->transaction(function () use ($downloadLinkService, $daemonRepository, $backup, $server, $data) {
-                                $url = $downloadLinkService->handle($backup, user());
+                            // The node reports this restore with the backup's uuid, like a restore of the backup
+                            // into a new server on the same node, so only one of them may start at a time.
+                            try {
+                                $started = $restoreService->whileRestoring($backup, function () use ($restoreService, $log, $downloadLinkService, $daemonRepository, $backup, $server, $data) {
+                                    if ($restoreService->isRestoringIntoNewServer($backup, $server->node_id)) {
+                                        return false;
+                                    }
 
-                                // Update the status right away for the server so that we know not to allow certain
-                                // actions against it via the Panel API.
-                                $server->update(['status' => ServerState::RestoringBackup]);
+                                    $log->transaction(function () use ($downloadLinkService, $daemonRepository, $backup, $server, $data) {
+                                        $url = $downloadLinkService->handle($backup, user());
 
-                                $daemonRepository->setServer($server)->restore($backup, $url, $data['truncate']);
-                            });
+                                        // Update the status right away for the server so that we know not to allow certain
+                                        // actions against it via the Panel API.
+                                        $server->update(['status' => ServerState::RestoringBackup]);
+
+                                        $daemonRepository->setServer($server)->restore($backup, $url, $data['truncate']);
+                                    });
+
+                                    return true;
+                                });
+                            } catch (RequestException|ConnectionException $exception) {
+                                // The node refused the restore or could not be reached, the transaction rolled back the server's status.
+                                return Notification::make()
+                                    ->title(trans('server/backup.actions.restore.notification_fail'))
+                                    ->body($exception instanceof RequestException ? ($exception->response->json('error') ?? $exception->getMessage()) : $exception->getMessage())
+                                    ->danger()
+                                    ->send();
+                            }
+
+                            if (!$started) {
+                                return Notification::make()
+                                    ->title(trans('server/backup.actions.restore.notification_fail'))
+                                    ->body(trans('admin/backup.restore.restoring_into_new_server'))
+                                    ->danger()
+                                    ->send();
+                            }
 
                             return Notification::make()
                                 ->title(trans('server/backup.actions.restore.notification_started'))
@@ -232,7 +274,7 @@ class BackupResource extends Resource
                         ->modalDescription(fn (Backup $backup) => trans('server/backup.actions.delete.description', ['backup' => $backup->name]))
                         ->modalSubmitActionLabel(trans('server/backup.actions.delete.title'))
                         ->successNotificationTitle(null)
-                        ->action(function (Backup $backup, DeleteBackupService $deleteBackupService) {
+                        ->action(function (Backup $backup, DeleteBackupService $deleteBackupService, Component $livewire) {
                             try {
                                 $deleteBackupService->handle($backup);
 
@@ -254,6 +296,9 @@ class BackupResource extends Resource
                                 ->subject($backup)
                                 ->property(['name' => $backup->name, 'failed' => !$backup->is_successful])
                                 ->log();
+
+                            // The backup count is shown in the sidebar.
+                            $livewire->dispatch('refresh-sidebar');
                         })
                         ->visible(fn (Backup $backup) => $backup->status !== BackupStatus::InProgress),
                 ])->iconSize(IconSize::Large),
@@ -268,8 +313,10 @@ class BackupResource extends Resource
                     ->createAnother(false)
                     ->hiddenLabel()
                     ->successNotificationTitle(null)
-                    ->action(function (InitiateBackupService $initiateBackupService, $data) use ($server) {
-                        $action = $initiateBackupService->setIgnoredFiles(explode(PHP_EOL, $data['ignored'] ?? ''));
+                    ->action(function (InitiateBackupService $initiateBackupService, $data, Component $livewire) use ($server) {
+                        $action = $initiateBackupService
+                            ->setIgnoredFiles(explode(PHP_EOL, $data['ignored'] ?? ''))
+                            ->setIncludeConfig((bool) ($data['include_config'] ?? true));
 
                         if (user()?->can(SubuserPermission::BackupDelete, $server)) {
                             $action->setIsLocked((bool) $data['is_locked']);
@@ -282,6 +329,8 @@ class BackupResource extends Resource
                                 ->subject($backup)
                                 ->property(['name' => $backup->name, 'locked' => (bool) $data['is_locked']])
                                 ->log();
+
+                            $livewire->dispatch('refresh-sidebar');
 
                             return Notification::make()
                                 ->title(trans('server/backup.actions.create.notification_success'))

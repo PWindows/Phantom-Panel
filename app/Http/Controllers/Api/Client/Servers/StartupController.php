@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Client\Servers;
 
+use App\Data\Api\Client\EggVariableData;
 use App\Exceptions\Model\DataValidationException;
 use App\Facades\Activity;
 use App\Http\Controllers\Api\Client\ClientApiController;
@@ -10,7 +11,6 @@ use App\Http\Requests\Api\Client\Servers\Startup\UpdateStartupVariableRequest;
 use App\Models\Server;
 use App\Models\ServerVariable;
 use App\Services\Servers\StartupCommandService;
-use App\Transformers\Api\Client\EggVariableTransformer;
 use Dedoc\Scramble\Attributes\Group;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
@@ -18,9 +18,6 @@ use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
 #[Group('Server - Startup')]
 class StartupController extends ClientApiController
 {
-    /**
-     * StartupController constructor.
-     */
     public function __construct(
         private StartupCommandService $startupCommandService,
     ) {
@@ -38,10 +35,10 @@ class StartupController extends ClientApiController
     {
         $startup = $this->startupCommandService->handle($server);
 
-        return $this->fractal->collection(
+        return $this->response->collection(
             $server->variables()->where('user_viewable', true)->orderBy('sort')->get()
         )
-            ->transformWith($this->getTransformer(EggVariableTransformer::class))
+            ->transformWith(EggVariableData::class)
             ->addMeta([
                 'startup_command' => $startup,
                 'docker_images' => $server->egg->docker_images,
@@ -73,11 +70,14 @@ class StartupController extends ClientApiController
         // Revalidate the variable value using the egg variable specific validation rules for it.
         $request->validate(['value' => $variable->rules]);
 
+        // A blank value is validated as null but stored as an empty string.
+        $new = $request->input('value') ?? '';
+
         ServerVariable::query()->updateOrCreate([
             'server_id' => $server->id,
             'variable_id' => $variable->id,
         ], [
-            'variable_value' => $request->input('value') ?? '',
+            'variable_value' => $new,
         ]);
 
         $variable = $variable->refresh();
@@ -85,19 +85,19 @@ class StartupController extends ClientApiController
 
         $startup = $this->startupCommandService->handle($server);
 
-        if ($original !== $request->input('value')) {
+        if ($original !== $new) {
             Activity::event('server:startup.edit')
                 ->subject($variable)
                 ->property([
                     'variable' => $variable->env_variable,
                     'old' => $original,
-                    'new' => $request->input('value') ?? '',
+                    'new' => $new,
                 ])
                 ->log();
         }
 
-        return $this->fractal->item($variable)
-            ->transformWith($this->getTransformer(EggVariableTransformer::class))
+        return $this->response->item($variable)
+            ->transformWith(EggVariableData::class)
             ->addMeta([
                 'startup_command' => $startup,
                 'raw_startup_command' => $server->startup,

@@ -2,11 +2,15 @@
 
 namespace App\Tests;
 
+use App\Helpers\OutboundUrlGuard;
+use App\Helpers\ProcessEnv;
 use App\Tests\Seeders\EggSeeder;
 use Carbon\CarbonImmutable;
 use Exception;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Support\Carbon;
+use Ramsey\Uuid\Uuid;
+use Ramsey\Uuid\UuidFactory;
 use Spatie\Permission\PermissionRegistrar;
 
 abstract class TestCase extends BaseTestCase
@@ -34,6 +38,27 @@ abstract class TestCase extends BaseTestCase
         config()->set('app.debug', false);
         config()->set('panel.auth.2fa_required', 0);
 
+        // Tests assert on the side effects of dispatched jobs, so the queue must run
+        // inline even when the shell exports a real queue connection.
+        config()->set('queue.default', 'sync');
+
+        // phpunit.xml and the shell put test values in the process environment; tests that
+        // need a variable locked by the server environment capture one explicitly.
+        ProcessEnv::capture([]);
+
+        // CI runs the test jobs without building the frontend, so rendered views
+        // must not require a Vite manifest.
+        $this->withoutVite();
+
+        // Tests must not depend on DNS, every host name is a public one unless a test says otherwise.
+        $this->app->bind(OutboundUrlGuard::class, fn () => new class extends OutboundUrlGuard
+        {
+            protected function lookup(string $host): array
+            {
+                return $host === 'localhost' ? ['127.0.0.1'] : ['93.184.215.14'];
+            }
+        });
+
         $this->setKnownUuidFactory();
 
         $this->app->make(PermissionRegistrar::class)->forgetCachedPermissions();
@@ -58,6 +83,11 @@ abstract class TestCase extends BaseTestCase
 
         Carbon::setTestNow();
         CarbonImmutable::setTestNow();
+
+        // MocksUuids pins the global Ramsey factory through setKnownUuidFactory and
+        // nothing restored it, so the pinned uuid leaked into every later test in the
+        // same process and collided on unique columns.
+        Uuid::setFactory(new UuidFactory());
     }
 
     /**

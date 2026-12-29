@@ -2,6 +2,7 @@
 
 namespace App\Filament\Server\Resources\Allocations;
 
+use App\Enums\ResourceLimit;
 use App\Enums\SubuserPermission;
 use App\Enums\TablerIcon;
 use App\Facades\Activity;
@@ -13,6 +14,7 @@ use App\Traits\Filament\BlockAccessInConflict;
 use App\Traits\Filament\CanCustomizePages;
 use App\Traits\Filament\CanCustomizeRelations;
 use App\Traits\Filament\CanModifyTable;
+use App\Traits\Filament\ThrottlesServerResources;
 use BackedEnum;
 use Exception;
 use Filament\Actions\Action;
@@ -31,6 +33,7 @@ class AllocationResource extends Resource
     use CanCustomizePages;
     use CanCustomizeRelations;
     use CanModifyTable;
+    use ThrottlesServerResources;
 
     protected static ?string $model = Allocation::class;
 
@@ -46,15 +49,23 @@ class AllocationResource extends Resource
         /** @var Server $server */
         $server = Filament::getTenant();
 
+        // Same answer for every row: an allocation's node is always the server's node.
+        $canUpdateNode = fn () => once(fn () => user()?->can('update', $server->node));
+        $hasSpareAllocations = fn () => once(fn () => $server->allocations()->count() > 1);
+
         return $table
+            ->emptyStateDescription('')
             ->columns([
                 TextColumn::make('ip')
+
                     ->label(trans('server/network.address'))
                     ->formatStateUsing(fn (Allocation $allocation) => $allocation->alias),
                 TextColumn::make('alias')
                     ->hidden(),
                 TextColumn::make('port')
-                    ->label(trans('server/network.port')),
+                    ->label(trans('server/network.port'))
+                    ->state(fn (Allocation $allocation) => $allocation->show_port ? $allocation->port : null)
+                    ->placeholder(trans('server/network.port_hidden')),
                 TextInputColumn::make('notes')
                     ->label(trans('server/network.notes'))
                     ->visibleFrom('sm')
@@ -81,33 +92,37 @@ class AllocationResource extends Resource
             ])
             ->recordActions([
                 DetachAction::make()
-                    ->visible(fn (Allocation $allocation) => !$allocation->is_locked || user()?->can('update', $allocation->node))
+                    ->visible(fn (Allocation $allocation) => (!$allocation->is_locked || $canUpdateNode()) && $hasSpareAllocations())
+
                     ->authorize(fn () => user()?->can(SubuserPermission::AllocationDelete, $server))
                     ->label(trans('server/network.delete'))
-                    ->action(function (Allocation $allocation) {
-                        Allocation::where('id', $allocation->id)->update([
-                            'notes' => null,
-                            'is_locked' => false,
-                            'server_id' => null,
-                        ]);
+                    ->hiddenLabel()
+                    ->tooltip(trans('server/network.delete'))
+                    ->action(function (Allocation $allocation) use ($server) {
+                        $server->releaseAllocations([$allocation->id], keepOne: true);
 
                         Activity::event('server:allocation.delete')
                             ->subject($allocation)
                             ->property('allocation', $allocation->address)
                             ->log();
-                    })
-                    ->after(fn (Allocation $allocation) => $allocation->id === $server->allocation_id && $server->update(['allocation_id' => $server->allocations()->first()?->id])),
+                    }),
             ])
             ->toolbarActions([
                 Action::make('add_allocation')
                     ->hiddenLabel()
-                    ->icon(fn () => $server->allocations()->count() >= $server->allocation_limit ? TablerIcon::NetworkOff : TablerIcon::Network)
+                    ->icon(fn () => $server->allocation === null || $server->allocations()->count() >= $server->allocation_limit ? TablerIcon::NetworkOff : TablerIcon::Network)
                     ->authorize(fn () => user()?->can(SubuserPermission::AllocationCreate, $server))
-                    ->tooltip(fn () => $server->allocations()->count() >= $server->allocation_limit ? trans('server/network.limit') : trans('server/network.add'))
-                    ->hidden(fn () => !config('panel.client_features.allocations.enabled') || $server->allocation === null)
-                    ->disabled(fn () => $server->allocations()->count() >= $server->allocation_limit)
-                    ->color(fn () => $server->allocations()->count() >= $server->allocation_limit ? 'danger' : 'primary')
+                    ->tooltip(fn () => match (true) {
+                        $server->allocation === null => trans('server/network.no_primary'),
+                        $server->allocations()->count() >= $server->allocation_limit => trans('server/network.limit'),
+                        default => trans('server/network.add'),
+                    })
+                    ->hidden(fn () => !config('panel.client_features.allocations.enabled'))
+                    ->disabled(fn () => $server->allocation === null || $server->allocations()->count() >= $server->allocation_limit)
+                    ->color(fn () => $server->allocation === null || $server->allocations()->count() >= $server->allocation_limit ? 'danger' : 'primary')
                     ->action(function (FindAssignableAllocationService $service) use ($server) {
+                        static::throttle(ResourceLimit::AllocationCreate, $server);
+
                         $allocation = $service->handle($server);
 
                         if (!$server->allocation_id) {

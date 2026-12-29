@@ -5,6 +5,7 @@ namespace App\Filament\Admin\Resources\Nodes\Pages;
 use App\Enums\TablerIcon;
 use App\Filament\Admin\Resources\Nodes\NodeResource;
 use App\Models\Node;
+use App\Traits\Filament\CanCustomizeFormComponents;
 use App\Traits\Filament\CanCustomizeHeaderActions;
 use App\Traits\Filament\CanCustomizeHeaderWidgets;
 use App\Traits\Filament\CanCustomizeSteps;
@@ -23,9 +24,11 @@ use Filament\Schemas\Schema;
 use Filament\Support\Enums\IconSize;
 use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\HtmlString;
+use Illuminate\Support\Str;
 
 class CreateNode extends CreateRecord
 {
+    use CanCustomizeFormComponents;
     use CanCustomizeHeaderActions;
     use CanCustomizeHeaderWidgets;
     use CanCustomizeSteps;
@@ -36,7 +39,7 @@ class CreateNode extends CreateRecord
 
     public function form(Schema $schema): Schema
     {
-        return $schema
+        return static::applyCustomFormComponents($schema
             ->components([
                 Wizard::make($this->getSteps())
                     ->columnSpanFull()
@@ -52,7 +55,7 @@ class CreateNode extends CreateRecord
                             {{ trans('admin/node.create') }}
                         </x-filament::icon-button>
                     BLADE))),
-            ]);
+            ]));
     }
 
     /** @return Step[] */
@@ -203,6 +206,7 @@ class CreateNode extends CreateRecord
                         ->label(trans('admin/node.ssl'))
                         ->columnSpan(2)
                         ->inline()
+                        ->required()
                         ->helperText(function () {
                             if (request()->isSecure()) {
                                 return trans('admin/node.panel_on_ssl');
@@ -253,6 +257,7 @@ class CreateNode extends CreateRecord
                 ])
                 ->schema([
                     ToggleButtons::make('maintenance_mode')
+                        ->required()
                         ->label(trans('admin/node.maintenance_mode'))->inline()
                         ->columnSpan(1)
                         ->default(false)
@@ -266,6 +271,7 @@ class CreateNode extends CreateRecord
                             false => 'success',
                         ]),
                     ToggleButtons::make('public')
+                        ->required()
                         ->default(true)
                         ->columnSpan(1)
                         ->label(trans('admin/node.use_for_deploy'))->inline()
@@ -319,6 +325,7 @@ class CreateNode extends CreateRecord
                                 ->afterStateUpdated(fn (Set $set) => $set('memory_overallocate', 0))
                                 ->formatStateUsing(fn (Get $get) => $get('memory') == 0)
                                 ->live()
+                                ->required()
                                 ->options([
                                     true => trans('admin/node.unlimited'),
                                     false => trans('admin/node.limited'),
@@ -358,6 +365,7 @@ class CreateNode extends CreateRecord
                                 ->dehydrated()
                                 ->label(trans('admin/node.disk'))->inlineLabel()->inline()
                                 ->live()
+                                ->required()
                                 ->afterStateUpdated(fn (Set $set) => $set('disk', 0))
                                 ->afterStateUpdated(fn (Set $set) => $set('disk_overallocate', 0))
                                 ->formatStateUsing(fn (Get $get) => $get('disk') == 0)
@@ -400,6 +408,7 @@ class CreateNode extends CreateRecord
                                 ->dehydrated()
                                 ->label(trans('admin/node.cpu'))->inlineLabel()->inline()
                                 ->live()
+                                ->required()
                                 ->afterStateUpdated(fn (Set $set) => $set('cpu', 0))
                                 ->afterStateUpdated(fn (Set $set) => $set('cpu_overallocate', 0))
                                 ->formatStateUsing(fn (Get $get) => $get('cpu') == 0)
@@ -440,8 +449,9 @@ class CreateNode extends CreateRecord
 
     protected function getRedirectUrlParameters(): array
     {
+        // Filament keys a tab by its translated label, so build the key the same way for every language.
         return [
-            'tab' => 'configuration-file::data::tab',
+            'tab' => Str::slug(Str::transliterate(trans('admin/node.tabs.config_file'), strict: true)) . '::data::tab',
         ];
     }
 

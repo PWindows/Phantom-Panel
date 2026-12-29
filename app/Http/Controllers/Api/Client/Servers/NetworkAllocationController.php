@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Client\Servers;
 
+use App\Data\Api\Client\AllocationData;
 use App\Exceptions\DisplayException;
 use App\Exceptions\Model\DataValidationException;
 use App\Facades\Activity;
@@ -14,16 +15,12 @@ use App\Http\Requests\Api\Client\Servers\Network\UpdateAllocationRequest;
 use App\Models\Allocation;
 use App\Models\Server;
 use App\Services\Allocations\FindAssignableAllocationService;
-use App\Transformers\Api\Client\AllocationTransformer;
 use Dedoc\Scramble\Attributes\Group;
 use Illuminate\Http\JsonResponse;
 
 #[Group('Server - Allocation')]
 class NetworkAllocationController extends ClientApiController
 {
-    /**
-     * NetworkAllocationController constructor.
-     */
     public function __construct(
         private FindAssignableAllocationService $assignableAllocationService,
     ) {
@@ -40,8 +37,8 @@ class NetworkAllocationController extends ClientApiController
      */
     public function index(GetNetworkRequest $request, Server $server): array
     {
-        return $this->fractal->collection($server->allocations)
-            ->transformWith($this->getTransformer(AllocationTransformer::class))
+        return $this->response->collection($server->allocations->each->setRelation('server', $server))
+            ->transformWith(AllocationData::class)
             ->toArray();
     }
 
@@ -67,8 +64,8 @@ class NetworkAllocationController extends ClientApiController
                 ->log();
         }
 
-        return $this->fractal->item($allocation)
-            ->transformWith($this->getTransformer(AllocationTransformer::class))
+        return $this->response->item($allocation)
+            ->transformWith(AllocationData::class)
             ->toArray();
     }
 
@@ -91,8 +88,8 @@ class NetworkAllocationController extends ClientApiController
             ->property('allocation', $allocation->address)
             ->log();
 
-        return $this->fractal->item($allocation)
-            ->transformWith($this->getTransformer(AllocationTransformer::class))
+        return $this->response->item($allocation)
+            ->transformWith(AllocationData::class)
             ->toArray();
     }
 
@@ -119,8 +116,8 @@ class NetworkAllocationController extends ClientApiController
             return $allocation;
         });
 
-        return $this->fractal->item($allocation)
-            ->transformWith($this->getTransformer(AllocationTransformer::class))
+        return $this->response->item($allocation)
+            ->transformWith(AllocationData::class)
             ->toArray();
     }
 
@@ -133,14 +130,10 @@ class NetworkAllocationController extends ClientApiController
      */
     public function delete(DeleteAllocationRequest $request, Server $server, Allocation $allocation): JsonResponse
     {
-        // Don't allow the deletion of allocations if the server does not have an
-        // allocation limit set.
-        throw_if(empty($server->allocation_limit), new DisplayException('You cannot delete allocations for this server: no allocation limit is set.'));
+        // Locked allocations can only be deleted by admins, same as on the server's network page.
+        throw_if($allocation->is_locked && $request->user()->cannot('update', $server->node), new DisplayException('You cannot delete a locked allocation.'));
 
-        Allocation::query()->where('id', $allocation->id)->update([
-            'notes' => null,
-            'server_id' => null,
-        ]);
+        $server->releaseAllocations([$allocation->id], keepOne: true);
 
         Activity::event('server:allocation.delete')
             ->subject($allocation)

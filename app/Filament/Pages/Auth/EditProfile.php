@@ -4,14 +4,19 @@ namespace App\Filament\Pages\Auth;
 
 use App\Enums\CustomizationKey;
 use App\Enums\TablerIcon;
+use App\Exceptions\DisplayException;
 use App\Extensions\OAuth\OAuthService;
 use App\Facades\Activity;
-use App\Models\ActivityLog;
+use App\Livewire\UserActivityTable;
 use App\Models\ApiKey;
 use App\Models\User;
+use App\Models\UserSession;
 use App\Models\UserSSHKey;
+use App\Rules\IpRange;
 use App\Services\Helpers\LanguageService;
+use App\Services\Helpers\ThemeService;
 use App\Services\Ssh\KeyCreationService;
+use App\Services\Users\UserSessionService;
 use App\Services\Users\UserUpdateService;
 use App\Traits\Filament\CanCustomizeHeaderActions;
 use App\Traits\Filament\CanCustomizeHeaderWidgets;
@@ -35,6 +40,7 @@ use Filament\Notifications\Notification;
 use Filament\Schemas\Components\Actions;
 use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Components\Group;
+use Filament\Schemas\Components\Livewire;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Tabs;
 use Filament\Schemas\Components\Tabs\Tab;
@@ -43,14 +49,17 @@ use Filament\Schemas\Components\View;
 use Filament\Schemas\Schema;
 use Filament\Support\Colors\Color;
 use Filament\Support\Enums\Width;
-use Illuminate\Database\Eloquent\Builder;
+use Filament\Support\Exceptions\Halt;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\HtmlString;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password;
 use Laravel\Socialite\Facades\Socialite;
 use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
+use SocialiteProviders\Steam\Provider as SteamProvider;
 
 /**
  * @method User getUser()
@@ -65,10 +74,20 @@ class EditProfile extends BaseEditProfile
 
     protected Request $request;
 
-    public function boot(OAuthService $oauthService, Request $request): void
+    protected ThemeService $themeService;
+
+    protected bool $themeChanged = false;
+
+    protected bool $passwordChanged = false;
+
+    protected UserSessionService $sessionService;
+
+    public function boot(OAuthService $oauthService, Request $request, ThemeService $themeService, UserSessionService $sessionService): void
     {
         $this->oauthService = $oauthService;
         $this->request = $request;
+        $this->themeService = $themeService;
+        $this->sessionService = $sessionService;
     }
 
     public function getMaxWidth(): Width|string
@@ -98,7 +117,8 @@ class EditProfile extends BaseEditProfile
             ->operation('edit')
             ->model($this->getUser())
             ->statePath('data')
-            ->inlineLabel(!static::isSimple());
+            ->inlineLabel(!static::isSimple())
+            ->disabled(fn () => config('panel.demo'));
     }
 
     /** @return Tab[] */
@@ -117,6 +137,7 @@ class EditProfile extends BaseEditProfile
                         ->label(trans('profile.username'))
                         ->required()
                         ->maxLength(255)
+                        ->live(debounce: 500)
                         ->unique(),
                     TextInput::make('email')
                         ->disabled(fn (User $user) => $user->is_managed_externally)
@@ -125,6 +146,7 @@ class EditProfile extends BaseEditProfile
                         ->email()
                         ->required()
                         ->maxLength(255)
+                        ->live(debounce: 500)
                         ->unique(),
                     TextInput::make('password')
                         ->hidden(fn (User $user) => $user->is_managed_externally)
@@ -140,11 +162,30 @@ class EditProfile extends BaseEditProfile
                         ->same('passwordConfirmation'),
                     TextInput::make('passwordConfirmation')
                         ->label(trans('profile.password_confirmation'))
+                        ->validationAttribute(trans('profile.password_confirmation_attribute'))
                         ->password()
                         ->prefixIcon(TablerIcon::PasswordFingerprint)
                         ->revealable(filament()->arePasswordsRevealable())
                         ->required()
                         ->visible(fn (Get $get) => filled($get('password')))
+                        ->dehydrated(false),
+                    TextInput::make('currentPassword')
+                        ->label(trans('profile.current_password'))
+                        ->validationAttribute(trans('profile.current_password_attribute'))
+                        // OAuth sign-ups get a random password they never saw, so point them to the reset flow.
+                        ->helperText(fn (User $user) => filled($user->oauth) && !config('auth.disable_password_login', false) ? trans('profile.current_password_oauth_help') : null)
+                        ->password()
+                        ->prefixIcon(TablerIcon::Lock)
+                        ->revealable(filament()->arePasswordsRevealable())
+                        ->autocomplete('current-password')
+                        ->currentPassword(guard: Filament::getAuthGuard())
+                        ->required()
+                        // Same as the client API: changing the username, email or password needs the current password.
+                        ->visible(fn (Get $get, User $user) => !$user->is_managed_externally && (
+                            filled($get('password'))
+                            || $get('email') !== $user->email
+                            || $get('username') !== $user->username
+                        ))
                         ->dehydrated(false),
                     Select::make('timezone')
                         ->label(trans('profile.timezone'))
@@ -172,6 +213,7 @@ class EditProfile extends BaseEditProfile
                         ->directory('avatars')
                         ->disk('public')
                         ->getUploadedFileNameForStorageUsing(fn () => $this->getUser()->id . '.png')
+                        ->preventFilePathTampering(allowFilePathUsing: fn (FileUpload $fileUpload, string $file) => $file === $fileUpload->getDirectory() . '/' . $this->getUser()->id . '.png')
                         ->formatStateUsing(function (FileUpload $fileUpload) {
                             $path = $fileUpload->getDirectory() . '/' . $this->getUser()->id . '.png';
                             if ($fileUpload->getDisk()->exists($path)) {
@@ -183,10 +225,12 @@ class EditProfile extends BaseEditProfile
                                 return $file->delete();
                             }
 
-                            if ($fileUpload->getDisk()->exists($file)) {
-                                return $fileUpload->getDisk()->delete($file);
+                            $path = $fileUpload->getDirectory() . '/' . $this->getUser()->id . '.png';
+                            if ($fileUpload->getDisk()->exists($path)) {
+                                return $fileUpload->getDisk()->delete($path);
                             }
                         }),
+                    $this->getSessionsSection(),
                 ]),
             Tab::make('oauth')
                 ->label(trans('profile.tabs.oauth'))
@@ -223,7 +267,17 @@ class EditProfile extends BaseEditProfile
                                         ->success()
                                         ->send();
                                 } else {
-                                    redirect(Socialite::with($id)->redirect()->getTargetUrl());
+                                    $nonce = Str::random(40);
+                                    session()->put('oauth_link', ['id' => $id, 'at' => now()->timestamp, 'nonce' => $nonce]);
+
+                                    $provider = Socialite::with($id);
+
+                                    // Steam has no OAuth state, so carry a nonce through its return URL instead.
+                                    if ($provider instanceof SteamProvider) {
+                                        $provider->redirectUrl(url("/auth/oauth/callback/$id?link=$nonce"));
+                                    }
+
+                                    redirect($provider->redirect()->getTargetUrl());
                                 }
                             });
                     }
@@ -233,7 +287,7 @@ class EditProfile extends BaseEditProfile
             Tab::make('2fa')
                 ->label(trans('profile.tabs.2fa'))
                 ->icon(TablerIcon::ShieldLock)
-                ->visible(fn () => Filament::hasMultiFactorAuthentication())
+                ->visible(fn () => Filament::hasMultiFactorAuthentication() && !config('panel.demo'))
                 ->schema(collect(Filament::getMultiFactorAuthenticationProviders())
                     ->sort(fn (MultiFactorAuthenticationProvider $multiFactorAuthenticationProvider) => $multiFactorAuthenticationProvider->isEnabled(Filament::auth()->user()) ? 0 : 1)
                     ->map(fn (MultiFactorAuthenticationProvider $multiFactorAuthenticationProvider) => Group::make($multiFactorAuthenticationProvider->getManagementSchemaComponents())
@@ -242,7 +296,7 @@ class EditProfile extends BaseEditProfile
             Tab::make('passkeys')
                 ->label(trans('profile.tabs.passkeys'))
                 ->icon(TablerIcon::Fingerprint)
-                ->hidden(fn () => !$this->request->isSecure())
+                ->hidden(fn () => !$this->request->isSecure() || config('panel.demo'))
                 ->schema([
                     Section::make(trans('profile.tabs.passkeys'))
                         ->description(trans('passkeys.description'))
@@ -253,6 +307,7 @@ class EditProfile extends BaseEditProfile
             Tab::make('api_keys')
                 ->label(trans('profile.tabs.api_keys'))
                 ->icon(TablerIcon::Key)
+                ->hidden(fn () => config('panel.demo'))
                 ->schema([
                     Grid::make(5)
                         ->schema([
@@ -260,6 +315,7 @@ class EditProfile extends BaseEditProfile
                                 ->schema([
                                     TextInput::make('description')
                                         ->label(trans('profile.description'))
+                                        ->maxLength(500)
                                         ->live(),
                                     TagsInput::make('allowed_ips')
                                         ->label(trans('profile.allowed_ips'))
@@ -267,6 +323,8 @@ class EditProfile extends BaseEditProfile
                                         ->splitKeys([',', ' ', 'Tab'])
                                         ->placeholder('127.0.0.1 or 192.168.1.1')
                                         ->helperText(trans('profile.allowed_ips_help'))
+                                        ->rules(['max:50'])
+                                        ->nestedRecursiveRules([new IpRange()])
                                         ->columnSpanFull(),
                                 ])
                                 ->headerActions([
@@ -274,11 +332,25 @@ class EditProfile extends BaseEditProfile
                                         ->label(trans('filament-actions::create.single.modal.actions.create.label'))
                                         ->disabled(fn (Get $get) => empty($get('description')))
                                         ->successRedirectUrl(self::getUrl(['tab' => 'api-keys::data::tab'], panel: 'app'))
-                                        ->action(function (Get $get, Action $action, User $user) {
-                                            $token = $user->createToken(
-                                                $get('description'),
-                                                $get('allowed_ips'),
-                                            );
+                                        ->action(function (Get $get, Action $action, User $user, Section $component) {
+                                            $component->getChildSchema()->validate();
+
+                                            try {
+                                                $token = $user->createToken(
+                                                    $get('description'),
+                                                    $get('allowed_ips'),
+                                                );
+                                            } catch (DisplayException $exception) {
+                                                Notification::make()
+                                                    ->title(trans('profile.could_not_create_api_key'))
+                                                    ->body($exception->getMessage())
+                                                    ->danger()
+                                                    ->send();
+
+                                                $action->failure();
+
+                                                return;
+                                            }
 
                                             Activity::event('user:api-key.create')
                                                 ->actor($user)
@@ -310,8 +382,8 @@ class EditProfile extends BaseEditProfile
                                                 $items = $component->getState();
                                                 $key = $items[$arguments['item']];
 
-                                                $apiKey = ApiKey::find($key['id'] ?? null);
-                                                if ($apiKey->exists()) {
+                                                $apiKey = $user->apiKeys()->find($key['id'] ?? null);
+                                                if ($apiKey) {
                                                     $apiKey->delete();
 
                                                     Activity::event('user:api-key.delete')
@@ -346,6 +418,7 @@ class EditProfile extends BaseEditProfile
             Tab::make('ssh_keys')
                 ->label(trans('profile.tabs.ssh_keys'))
                 ->icon(TablerIcon::LockCode)
+                ->hidden(fn () => config('panel.demo'))
                 ->schema([
                     Grid::make(5)->schema([
                         Section::make(trans('profile.create_ssh_key'))->columnSpan(3)
@@ -405,8 +478,8 @@ class EditProfile extends BaseEditProfile
                                             $items = $component->getState();
                                             $key = $items[$arguments['item']];
 
-                                            $sshKey = UserSSHKey::find($key['id'] ?? null);
-                                            if ($sshKey->exists()) {
+                                            $sshKey = $user->sshKeys()->find($key['id'] ?? null);
+                                            if ($sshKey) {
                                                 $sshKey->delete();
 
                                                 Activity::event('user:ssh-key.delete')
@@ -442,19 +515,7 @@ class EditProfile extends BaseEditProfile
                 ->label(trans('profile.tabs.activity'))
                 ->icon(TablerIcon::History)
                 ->schema([
-                    Repeater::make('activity') // TODO: move to a table
-                        ->label(trans('profile.activity_info'))
-                        ->inlineLabel(false)
-                        ->deletable(false)
-                        ->addable(false)
-                        ->relationship(null, function (Builder $query) {
-                            $query->orderByDesc('timestamp')->limit(50);
-                        })
-                        ->schema([
-                            TextEntry::make('log')
-                                ->hiddenLabel()
-                                ->state(fn (ActivityLog $log) => new HtmlString($log->htmlable())),
-                        ]),
+                    Livewire::make(UserActivityTable::class),
                 ]),
             Tab::make('customization')
                 ->label(trans('profile.tabs.customization'))
@@ -475,6 +536,7 @@ class EditProfile extends BaseEditProfile
                             ToggleButtons::make('top_navigation')
                                 ->label(trans('profile.navigation'))
                                 ->inline()
+                                ->required()
                                 ->options([
                                     'sidebar' => trans('profile.sidebar'),
                                     'topbar' => trans('profile.topbar'),
@@ -483,11 +545,16 @@ class EditProfile extends BaseEditProfile
                             ToggleButtons::make('button_style')
                                 ->label(trans('profile.button_style'))
                                 ->inline()
-                                ->default('icon')
+                                ->required()
                                 ->options([
                                     true => trans('profile.icon'),
                                     false => trans('profile.icon_button'),
                                 ]),
+                            Select::make('theme')
+                                ->label(trans('profile.theme'))
+                                ->options(fn (ThemeService $themeService) => $themeService->getUserThemeOptions())
+                                ->selectablePlaceholder(false)
+                                ->visible(fn (ThemeService $themeService) => $themeService->canChooseTheme()),
                         ]),
                     Section::make(trans('profile.admin'))
                         ->collapsible()
@@ -498,6 +565,7 @@ class EditProfile extends BaseEditProfile
                                 ->label(trans('profile.redirect_to_admin'))
                                 ->helperText(trans('profile.redirect_to_admin_help'))
                                 ->inline()
+                                ->required()
                                 ->boolean(),
                         ]),
                     Section::make(trans('profile.console'))
@@ -592,6 +660,216 @@ class EditProfile extends BaseEditProfile
         ];
     }
 
+    protected function getSessionsSection(): Section
+    {
+        $item = fn (array $arguments, Repeater $component): array => $component->getState()[$arguments['item']] ?? [];
+
+        return Section::make(trans('profile.sessions.heading'))
+            ->inlineLabel(false)
+            ->collapsible()
+            ->description(trans('profile.sessions.description'))
+            ->icon(TablerIcon::DevicesPc)
+            ->headerActions([
+                Action::make('exclude_sign_out_other_sessions')
+                    ->label(trans('profile.sessions.sign_out_others'))
+                    ->icon(TablerIcon::Logout2)
+                    ->color('danger')
+                    ->visible(fn () => count($this->data['sessions'] ?? []) > 1)
+                    ->requiresConfirmation()
+                    ->modalHeading(trans('profile.sessions.sign_out_others'))
+                    ->modalDescription(trans('profile.sessions.sign_out_others_description'))
+                    ->modalSubmitActionLabel(trans('profile.sessions.sign_out'))
+                    ->action(function (User $user, UserSessionService $service) {
+                        $current = $service->current($this->request, $user);
+                        // Without a known current device we'd sign this browser out as well.
+                        $count = $current ? $service->revokeOthers($user, $current) : 0;
+
+                        $this->data['sessions'] = $this->getSessionsState();
+
+                        Notification::make()
+                            ->title(trans_choice('profile.sessions.signed_out_others', $count, ['count' => $count]))
+                            ->success()
+                            ->send();
+                    }),
+            ])
+            ->schema([
+                Repeater::make('sessions')
+                    ->hiddenLabel()
+                    ->inlineLabel(false)
+                    ->addable(false)
+                    ->reorderable(false)
+                    ->dehydrated(false)
+                    ->grid(['default' => 1, 'md' => 2, '2xl' => 3])
+                    ->itemLabel(fn (array $state) => $this->sessionItemLabel($state))
+                    ->extraItemActions([
+                        Action::make('rename')
+                            ->iconButton()
+                            ->icon(TablerIcon::Pencil)
+                            ->color('gray')
+                            ->tooltip(trans('profile.sessions.rename'))
+                            ->modalHeading(trans('profile.sessions.rename_heading'))
+                            ->modalIcon(TablerIcon::Pencil)
+                            ->modalWidth(Width::Medium)
+                            ->modalSubmitActionLabel(trans('profile.sessions.rename'))
+                            ->fillForm(fn (array $arguments, Repeater $component) => ['name' => $item($arguments, $component)['name'] ?? null])
+                            ->schema(fn (array $arguments, Repeater $component) => [
+                                TextInput::make('name')
+                                    ->label(trans('profile.sessions.name'))
+                                    ->placeholder($item($arguments, $component)['detected'] ?? null)
+                                    ->helperText(trans('profile.sessions.name_help', ['detected' => $item($arguments, $component)['detected'] ?? '']))
+                                    ->maxLength(64)
+                                    ->autofocus(),
+                            ])
+                            ->action(function (array $data, array $arguments, Repeater $component, User $user, UserSessionService $service) {
+                                $items = $component->getState();
+                                $session = $user->sessions()->find($items[$arguments['item']]['id'] ?? null);
+                                if (!$session) {
+                                    return;
+                                }
+
+                                $service->rename($user, $session, $data['name'] ?? null);
+
+                                $items[$arguments['item']] = $this->sessionState($session, (bool) ($items[$arguments['item']]['is_current'] ?? false));
+                                $component->state($items);
+
+                                Notification::make()->title(trans('profile.sessions.renamed'))->success()->send();
+                            }),
+                    ])
+                    ->deleteAction(fn (Action $action) => $action
+                        ->icon(TablerIcon::Logout)
+                        ->tooltip(trans('profile.sessions.sign_out'))
+                        ->hidden(fn (array $arguments, Repeater $component) => (bool) ($item($arguments, $component)['is_current'] ?? false))
+                        ->requiresConfirmation()
+                        ->modalIcon(TablerIcon::Logout)
+                        ->modalHeading(fn (array $arguments, Repeater $component) => trans('profile.sessions.sign_out_heading', ['device' => $item($arguments, $component)['display'] ?? '']))
+                        ->modalDescription(trans('profile.sessions.sign_out_description'))
+                        ->modalSubmitActionLabel(trans('profile.sessions.sign_out'))
+                        ->action(function (array $arguments, Repeater $component, User $user, UserSessionService $service) {
+                            $items = $component->getState();
+                            $session = $user->sessions()->find($items[$arguments['item']]['id'] ?? null);
+
+                            if ($session && !$service->revoke($user, $session, $service->current($this->request, $user))) {
+                                Notification::make()->title(trans('profile.sessions.sign_out_failed'))->danger()->send();
+
+                                return;
+                            }
+
+                            unset($items[$arguments['item']]);
+                            $component->state($items);
+                            $component->callAfterStateUpdated();
+
+                            Notification::make()->title(trans('profile.sessions.signed_out'))->success()->send();
+                        }))
+                    ->schema([
+                        TextEntry::make('meta')
+                            ->hiddenLabel()
+                            ->inlineLabel(false)
+                            ->state(fn (Get $get) => $this->sessionMeta($get)),
+                    ]),
+                TextEntry::make('inactivity_notice')
+                    ->hiddenLabel()
+                    ->inlineLabel(false)
+                    ->color('gray')
+                    ->icon(TablerIcon::InfoCircle)
+                    ->state(fn () => trans('profile.sessions.inactivity_notice', ['days' => UserSession::inactivityDays()]))
+                    ->visible(fn () => UserSession::inactivityDays() !== null),
+            ]);
+    }
+
+    /**
+     * Repeater state for the signed-in devices, the current device first.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    protected function getSessionsState(): array
+    {
+        $user = $this->getUser();
+        $current = $this->sessionService->current($this->request, $user);
+
+        return $user->sessions()
+            ->active()
+            ->orderByDesc('last_active_at')
+            ->get()
+            ->sortByDesc(fn (UserSession $session) => $current && $session->is($current))
+            ->mapWithKeys(fn (UserSession $session) => [
+                "session-$session->id" => $this->sessionState($session, $current && $session->is($current)),
+            ])
+            ->all();
+    }
+
+    /**
+     * Card header: device icon, name and a "This device" badge.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    protected function sessionItemLabel(array $state): HtmlString
+    {
+        $badge = ($state['is_current'] ?? false)
+            ? Blade::render('<x-filament::badge color="success" size="sm" :icon="$icon">{{ $label }}</x-filament::badge>', [
+                'icon' => TablerIcon::CircleCheck,
+                'label' => trans('profile.sessions.this_device'),
+            ])
+            : '';
+
+        return new HtmlString(
+            '<span class="flex items-center gap-2 min-w-0">'
+            . svg($state['icon'] ?? TablerIcon::QuestionMark->value, 'h-5 w-5 shrink-0 text-gray-500 dark:text-gray-400')->toHtml()
+            . '<span class="truncate">' . e($state['display'] ?? '') . '</span>'
+            . $badge
+            . '</span>'
+        );
+    }
+
+    /**
+     * One compact, wrapping line of details: detected device (when renamed), last active, IP,
+     * signed in, remembered.
+     */
+    protected function sessionMeta(Get $get): HtmlString
+    {
+        $parts = [
+            filled($get('name')) ? [TablerIcon::DeviceDesktopAnalytics, $get('detected'), $get('user_agent')] : null,
+            [TablerIcon::Clock, $get('last_active'), $get('last_active_at_full')],
+            [TablerIcon::World, $get('ip_address') ?? '—', null],
+            [TablerIcon::Login, $get('signed_in'), $get('created_at_full')],
+            $get('remember') ? [TablerIcon::Lock, trans('profile.sessions.remembered'), null] : null,
+        ];
+
+        $html = collect($parts)->filter()->map(fn (array $part) => sprintf(
+            '<span class="inline-flex items-center gap-1 min-w-0 break-all"%s>%s<span>%s</span></span>',
+            $part[2] ? ' title="' . e($part[2]) . '"' : '',
+            svg($part[0]->value, 'h-4 w-4 shrink-0')->toHtml(),
+            e($part[1]),
+        ))->implode('');
+
+        return new HtmlString('<span class="flex flex-wrap gap-x-4 gap-y-1 text-sm text-gray-500 dark:text-gray-400">' . $html . '</span>');
+    }
+
+    /** @return array<string, mixed> */
+    protected function sessionState(UserSession $session, bool $isCurrent): array
+    {
+        $timezone = $this->getUser()->timezone ?? config('app.timezone');
+        $lastActive = $session->last_active_at;
+        $activeNow = $isCurrent || ($lastActive && $lastActive->gt(now()->subMinutes(5)));
+
+        return [
+            'id' => $session->id,
+            'name' => $session->name,
+            'detected' => $session->detectedLabel(),
+            'display' => $session->displayName(),
+            'icon' => $session->icon()->value,
+            'user_agent' => $session->user_agent,
+            'ip_address' => $session->ip_address,
+            'remember' => $session->remember,
+            'is_current' => $isCurrent,
+            'last_active' => $activeNow
+                ? trans('profile.sessions.active_now')
+                : trans('profile.sessions.last_active', ['time' => $lastActive?->diffForHumans() ?? '—']),
+            'last_active_at_full' => $lastActive?->timezone($timezone)->format('M j, Y g:ia'),
+            'signed_in' => trans('profile.sessions.signed_in', ['time' => $session->created_at?->diffForHumans() ?? '—']),
+            'created_at_full' => $session->created_at?->timezone($timezone)->format('M j, Y g:ia'),
+        ];
+    }
+
     protected function getFormActions(): array
     {
         return [];
@@ -605,6 +883,46 @@ class EditProfile extends BaseEditProfile
                 ->tooltip(trans('filament-panels::auth/pages/edit-profile.actions.cancel.label'))
                 ->hiddenLabel()
                 ->icon(TablerIcon::ArrowLeft),
+            Action::make('delete_account')
+                ->hiddenLabel()
+                ->icon(TablerIcon::Trash)
+                ->color('danger')
+                ->hidden(fn () => $this->getUser()->is_managed_externally || config('panel.demo'))
+                ->disabled(fn () => $this->accountDeletionBlockedReason() !== null)
+                ->tooltip(fn () => $this->accountDeletionBlockedReason() ?? trans('profile.delete_account'))
+                ->requiresConfirmation()
+                ->modalHeading(trans('profile.delete_account'))
+                ->modalDescription(trans('profile.delete_account_help'))
+                ->schema(fn () => [
+                    $this->getUser()->password === null
+                        ? TextInput::make('username')
+                            ->label(trans('profile.delete_account_username'))
+                            ->required()
+                            ->in([$this->getUser()->username])
+                        : TextInput::make('current_password')
+                            ->label(trans('profile.current_password'))
+                            ->password()
+                            ->required()
+                            ->currentPassword(),
+                ])
+                ->action(function () {
+                    $user = $this->getUser();
+
+                    if ($reason = $this->accountDeletionBlockedReason()) {
+                        Notification::make()->title($reason)->danger()->send();
+
+                        return;
+                    }
+
+                    // Log out first so User::deleting doesn't treat this as an admin deleting themselves.
+                    Filament::auth()->logout();
+                    $user->delete();
+
+                    session()->invalidate();
+                    session()->regenerateToken();
+
+                    $this->redirect(Filament::getLoginUrl());
+                }),
             Action::make('save')
                 ->hiddenLabel()
                 ->action('save')
@@ -615,6 +933,22 @@ class EditProfile extends BaseEditProfile
 
     }
 
+    private function accountDeletionBlockedReason(): ?string
+    {
+        $user = $this->getUser();
+
+        return match (true) {
+            $user->servers()->exists() => trans('exceptions.users.has_servers'),
+            $user->isLastRootAdmin() => trans('profile.delete_account_last_admin'),
+            default => null,
+        };
+    }
+
+    protected function beforeSave(): void
+    {
+        throw_if(config('panel.demo'), new Halt('Disabled on demo'));
+    }
+
     protected function mutateFormDataBeforeSave(array $data): array
     {
         $customization = [
@@ -623,6 +957,7 @@ class EditProfile extends BaseEditProfile
             'console_rows' => $data['console_rows'],
             'console_graph_period' => $data['console_graph_period'],
             'dashboard_layout' => $data['dashboard_layout'],
+            'theme' => $theme = $data['theme'] ?? $this->getUser()->getCustomization(CustomizationKey::Theme),
             'top_navigation' => $data['top_navigation'],
             'button_style' => $data['button_style'],
             'redirect_to_admin' => $data['redirect_to_admin'] ?? $this->getUser()->getCustomization(CustomizationKey::RedirectToAdmin),
@@ -633,6 +968,7 @@ class EditProfile extends BaseEditProfile
             $data['console_font_size'],
             $data['console_rows'],
             $data['dashboard_layout'],
+            $data['theme'],
             $data['top_navigation'],
             $data['button_style'],
             $data['redirect_to_admin'],
@@ -640,7 +976,44 @@ class EditProfile extends BaseEditProfile
 
         $data['customization'] = json_encode($customization);
 
+        $this->themeChanged = $theme !== $this->getUser()->getCustomization(CustomizationKey::Theme);
+        $this->passwordChanged = filled($data['password'] ?? null);
+
         return $data;
+    }
+
+    protected function afterSave(): void
+    {
+        $this->data['currentPassword'] = null;
+
+        $user = $this->getUser();
+
+        // Log the same events as the client API account endpoints.
+        foreach (['username', 'email'] as $field) {
+            if ($user->wasChanged($field)) {
+                Activity::event("user:account.$field-changed")
+                    ->actor($user)
+                    ->subject($user)
+                    ->property(['old' => $user->getPrevious()[$field], 'new' => $user->{$field}])
+                    ->log();
+            }
+        }
+
+        if ($this->passwordChanged) {
+            Activity::event('user:account.password-changed')->actor($user)->subject($user)->log();
+
+            // Sign out every other device; they need the new password to get back in.
+
+            if ($current = $this->sessionService->current($this->request, $user)) {
+                $this->sessionService->revokeOthers($user, $current);
+            }
+
+            $this->data['sessions'] = $this->getSessionsState();
+        }
+
+        if ($this->themeChanged) {
+            $this->js('window.location.reload()');
+        }
     }
 
     protected function mutateFormDataBeforeFill(array $data): array
@@ -650,8 +1023,10 @@ class EditProfile extends BaseEditProfile
         $data['console_rows'] = (int) $this->getUser()->getCustomization(CustomizationKey::ConsoleRows);
         $data['console_graph_period'] = (int) $this->getUser()->getCustomization(CustomizationKey::ConsoleGraphPeriod);
         $data['dashboard_layout'] = $this->getUser()->getCustomization(CustomizationKey::DashboardLayout);
+        $data['theme'] = $this->themeService->getSelectedOption();
         $data['button_style'] = $this->getUser()->getCustomization(CustomizationKey::ButtonStyle);
         $data['redirect_to_admin'] = $this->getUser()->getCustomization(CustomizationKey::RedirectToAdmin);
+        $data['sessions'] = $this->getSessionsState();
 
         // Handle migration from boolean to string navigation types
         $topNavigation = $this->getUser()->getCustomization(CustomizationKey::TopNavigation);

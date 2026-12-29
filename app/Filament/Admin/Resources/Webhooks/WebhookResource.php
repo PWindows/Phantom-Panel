@@ -4,7 +4,8 @@ namespace App\Filament\Admin\Resources\Webhooks;
 
 use App\Enums\TablerIcon;
 use App\Enums\WebhookScope;
-use App\Enums\WebhookType;
+use App\Extensions\Webhooks\WebhookForm;
+use App\Facades\WebhookTypes;
 use App\Filament\Admin\Resources\Webhooks\Pages\CreateWebhookConfiguration;
 use App\Filament\Admin\Resources\Webhooks\Pages\EditWebhookConfiguration;
 use App\Filament\Admin\Resources\Webhooks\Pages\ListWebhookConfigurations;
@@ -12,28 +13,21 @@ use App\Filament\Admin\Resources\Webhooks\Pages\ViewWebhookConfiguration;
 use App\Livewire\AlertBanner;
 use App\Models\Server;
 use App\Models\WebhookConfiguration;
+use App\Rules\WebhookEndpoint;
 use App\Traits\Filament\CanCustomizePages;
 use App\Traits\Filament\CanCustomizeRelations;
 use App\Traits\Filament\CanModifyForm;
 use App\Traits\Filament\CanModifyTable;
 use BackedEnum;
-use Exception;
 use Filament\Actions\BulkActionGroup;
 use Filament\Actions\CreateAction;
 use Filament\Actions\DeleteBulkAction;
 use Filament\Actions\EditAction;
 use Filament\Actions\ReplicateAction;
 use Filament\Actions\ViewAction;
-use Filament\Forms\Components\Checkbox;
 use Filament\Forms\Components\CheckboxList;
-use Filament\Forms\Components\ColorPicker;
 use Filament\Forms\Components\Hidden;
-use Filament\Forms\Components\KeyValue;
-use Filament\Forms\Components\Repeater;
-use Filament\Forms\Components\Select;
-use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
-use Filament\Forms\Components\ToggleButtons;
 use Filament\Resources\Pages\PageRegistration;
 use Filament\Resources\Resource;
 use Filament\Schemas\Components\Grid;
@@ -43,7 +37,6 @@ use Filament\Schemas\Components\Tabs\Tab;
 use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Components\Utilities\Set;
 use Filament\Schemas\Schema;
-use Filament\Support\Components\Component;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Filters\SelectFilter;
@@ -91,22 +84,29 @@ class WebhookResource extends Resource
 
     public static function defaultTable(Table $table): Table
     {
+        $isServerTab = fn ($livewire): bool => ($livewire->activeTab ?? null) === 'server-webhooks';
+
         return $table
             ->groups([
                 'server.name',
             ])
+            ->groupingSettingsHidden(fn ($livewire) => !$isServerTab($livewire))
             ->columns([
                 TextColumn::make('name')
                     ->label(trans('admin/webhook.name')),
                 TextColumn::make('description')
                     ->label(trans('admin/webhook.table.description')),
                 IconColumn::make('type')
-                    ->label(trans('admin/webhook.type')),
+                    ->label(trans('admin/webhook.type'))
+                    ->icon(fn (?string $state) => WebhookTypes::get($state)?->getIcon() ?? TablerIcon::PuzzleOff)
+                    ->color(fn (?string $state) => WebhookTypes::get($state)?->getColor() ?? 'gray')
+                    ->tooltip(fn (?string $state) => WebhookTypes::get($state)?->getLabel() ?? trans('admin/webhook.unavailable_type')),
                 TextColumn::make('server.name')
-                    ->label('Server')
+                    ->label(trans('admin/webhook.server'))
                     ->placeholder('—')
                     ->icon('tabler-server')
-                    ->iconColor('info'),
+                    ->iconColor('info')
+                    ->visible($isServerTab),
                 TextColumn::make('endpoint')
                     ->label(trans('admin/webhook.endpoint'))
                     ->formatStateUsing(fn (string $state) => str($state)->after('://'))
@@ -126,7 +126,8 @@ class WebhookResource extends Resource
                     ->successRedirectUrl(fn (WebhookConfiguration $replica) => EditWebhookConfiguration::getUrl(['record' => $replica])),
             ])
             ->toolbarActions([
-                CreateAction::make(),
+                CreateAction::make()
+                    ->hidden($isServerTab),
                 BulkActionGroup::make([
                     DeleteBulkAction::make('exclude_bulk_delete'),
                 ]),
@@ -134,14 +135,14 @@ class WebhookResource extends Resource
             ->emptyStateIcon(TablerIcon::Webhook)
             ->emptyStateDescription('')
             ->emptyStateHeading(trans('admin/webhook.no_webhooks'))
-            ->persistFiltersInSession()
             ->filters([
                 SelectFilter::make('type')
-                    ->options(WebhookType::class)
+                    ->options(fn () => WebhookTypes::getOptions())
                     ->attribute('type'),
                 SelectFilter::make('server_id')
-                    ->label('Server')
-                    ->options(Server::query()->pluck('name', 'id')->toArray()),
+                    ->label(trans('admin/webhook.server'))
+                    ->options(fn () => Server::query()->pluck('name', 'id')->toArray())
+                    ->visible($isServerTab),
             ]);
     }
 
@@ -150,7 +151,6 @@ class WebhookResource extends Resource
         return $schema
             ->components([
                 Tabs::make('webhook_tabs')
-                    ->persistTab()
                     ->columnSpanFull()
                     ->tabs([
                         Tab::make(trans('admin/webhook.information'))
@@ -161,39 +161,27 @@ class WebhookResource extends Resource
                                         TextInput::make('name')
                                             ->label(trans('admin/webhook.name'))
                                             ->required(),
-                                        Select::make('server_id')
-                                            ->label(trans('admin/webhook.server'))
-                                            ->relationship('server', 'id')
-                                            ->preload()
-                                            ->disabled(),
+                                        TextInput::make('description')
+                                            ->label(trans('admin/webhook.description'))
+                                            ->required(),
                                     ]),
-                                TextInput::make('description')
-                                    ->label(trans('admin/webhook.description'))
-                                    ->required(),
                                 Grid::make()
                                     ->schema([
-                                        ToggleButtons::make('type')
-                                            ->label(trans('admin/webhook.type'))
-                                            ->live()
-                                            ->inline()
-                                            ->options(WebhookType::class)
-                                            ->default(WebhookType::Regular),
+                                        WebhookForm::typeSelector(),
                                         Hidden::make('scope')
                                             ->formatStateUsing(fn (Get $get) => $get('server_id') ? WebhookScope::Server : WebhookScope::Global),
                                         TextInput::make('endpoint')
                                             ->label(trans('admin/webhook.endpoint'))
                                             ->required()
-                                            ->afterStateUpdated(fn (?string $state, Set $set) => $set('type', $state && str($state)->contains('discord.com') ? WebhookType::Discord : WebhookType::Regular)),
+                                            ->rule(new WebhookEndpoint())
+                                            ->live(onBlur: true)
+                                            ->afterStateUpdated(fn (?string $state, ?string $old, Get $get, Set $set) => $set('type', WebhookTypes::detectFor($state, $old, $get('type')))),
                                     ]),
                             ]),
                         Tab::make(trans('admin/webhook.payload'))
                             ->icon(TablerIcon::FileCode)
-                            ->schema([
-                                Section::make()
-                                    ->schema(fn (Get $get) => $get('type') === WebhookType::Discord
-                                        ? self::getDiscordFields()
-                                        : self::getRegularFields()
-                                    ),
+                            ->schema(fn (Get $get) => [
+                                WebhookForm::payloadSection($get('type'), self::resolveScope($get('scope'))),
                             ]),
                         Tab::make(trans('admin/webhook.events'))
                             ->icon(TablerIcon::Star)
@@ -202,14 +190,7 @@ class WebhookResource extends Resource
                                     ->schema([
                                         CheckboxList::make('events')
                                             ->live()
-                                            ->options(function (Get $get) {
-                                                $scope = $get('scope');
-                                                if (!$scope instanceof WebhookScope) {
-                                                    $scope = WebhookScope::from($scope ?? 'global');
-                                                }
-
-                                                return WebhookConfiguration::filamentCheckboxList($scope);
-                                            })
+                                            ->options(fn (Get $get) => WebhookConfiguration::filamentCheckboxList(self::resolveScope($get('scope'))))
                                             ->searchable()
                                             ->bulkToggleable()
                                             ->columns(3)
@@ -221,177 +202,18 @@ class WebhookResource extends Resource
             ]);
     }
 
-    /** @return Component[]
-     * @throws Exception
-     */
-    private static function getRegularFields(): array
+    private static function resolveScope(mixed $scope): WebhookScope
     {
-        return [
-            KeyValue::make('headers')
-                ->label(trans('admin/webhook.headers'))
-                ->default(fn () => [
-                    'X-Webhook-Event' => '{{event}}',
-                ]),
-        ];
-    }
+        if ($scope instanceof WebhookScope) {
+            return $scope;
+        }
 
-    /** @return Component[]
-     * @throws Exception
-     */
-    private static function getDiscordFields(): array
-    {
-        return [
-            Grid::make()
-                ->schema([
-                    Section::make()
-                        ->columnSpanFull()
-                        ->poll('15s')
-                        ->view('filament.components.webhooksection'),
-                    Grid::make()
-                        ->columnSpan(8)
-                        ->schema([
-                            Section::make(trans('admin/webhook.discord_message.profile'))
-                                ->collapsible()
-                                ->columnSpanFull()
-
-                                ->schema([
-                                    TextInput::make('username')
-                                        ->live(debounce: 500)
-                                        ->label(trans('admin/webhook.discord_message.username')),
-                                    TextInput::make('avatar_url')
-                                        ->live(debounce: 500)
-                                        ->label(trans('admin/webhook.discord_message.avatar_url')),
-                                ]),
-                            Section::make(trans('admin/webhook.discord_message.message'))
-                                ->columnSpanFull()
-                                ->collapsible()
-                                ->schema([
-                                    TextInput::make('content')
-                                        ->label(trans('admin/webhook.discord_message.message'))
-                                        ->live(debounce: 500)
-                                        ->required(fn (Get $get) => empty($get('embeds'))),
-                                    TextInput::make('thread_name')
-                                        ->label(trans('admin/webhook.discord_message.forum_thread')),
-                                    CheckboxList::make('flags')
-                                        ->label(trans('admin/webhook.discord_embed.flags'))
-                                        ->options([
-                                            (1 << 2) => trans('admin/webhook.discord_message.supress_embeds'),        // Discord flag: SUPPRESS_EMBEDS (4)
-                                            (1 << 12) => trans('admin/webhook.discord_message.supress_notifications'), // Discord flag: SUPPRESS_NOTIFICATIONS (4096)
-                                        ])
-                                        ->descriptions([
-                                            (1 << 2) => trans('admin/webhook.discord_message.supress_embeds_text'),
-                                            (1 << 12) => trans('admin/webhook.discord_message.supress_notifications_text'),
-                                        ]),
-                                    CheckboxList::make('allowed_mentions')
-                                        ->label(trans('admin/webhook.discord_embed.allowed_mentions'))
-                                        ->options([
-                                            'roles' => trans('admin/webhook.discord_embed.roles'),
-                                            'users' => trans('admin/webhook.discord_embed.users'),
-                                            'everyone' => trans('admin/webhook.discord_embed.everyone'),
-                                        ]),
-                                ]),
-                            Repeater::make('embeds')
-                                ->live(debounce: 500)
-                                ->itemLabel(fn (array $state) => $state['title'] ?? '')
-                                ->addActionLabel(trans('admin/webhook.discord_embed.add_embed'))
-                                ->required(fn (Get $get) => empty($get('content')))
-                                ->reorderable()
-                                ->columnSpanFull()
-                                ->collapsible()
-                                ->maxItems(10)
-                                ->schema([
-                                    Section::make(trans('admin/webhook.discord_embed.author'))
-                                        ->collapsible()
-                                        ->collapsed()
-                                        ->schema([
-                                            TextInput::make('author.name')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.author'))
-                                                ->required(fn (Get $get) => filled($get('author.url')) || filled($get('author.icon_url'))),
-                                            TextInput::make('author.url')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.author_url')),
-                                            TextInput::make('author.icon_url')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.author_icon_url')),
-                                        ]),
-                                    Section::make(trans('admin/webhook.discord_embed.body'))
-                                        ->collapsible()
-                                        ->collapsed()
-                                        ->schema([
-                                            TextInput::make('title')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.title'))
-                                                ->required(fn (Get $get) => $get('description') === null),
-                                            Textarea::make('description')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.body'))
-                                                ->required(fn (Get $get) => $get('title') === null),
-                                            ColorPicker::make('color')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.color'))
-                                                ->hex(),
-                                            TextInput::make('url')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.url')),
-                                        ]),
-                                    Section::make(trans('admin/webhook.discord_embed.images'))
-                                        ->collapsible()
-                                        ->collapsed()
-                                        ->schema([
-                                            TextInput::make('image.url')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.image_url')),
-                                            TextInput::make('thumbnail.url')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.image_thumbnail')),
-                                        ]),
-                                    Section::make(trans('admin/webhook.discord_embed.footer'))
-                                        ->collapsible()
-                                        ->collapsed()
-                                        ->schema([
-                                            TextInput::make('footer.text')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.footer')),
-                                            Checkbox::make('has_timestamp')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.has_timestamp')),
-                                            TextInput::make('footer.icon_url')
-                                                ->live(debounce: 500)
-                                                ->label(trans('admin/webhook.discord_embed.footer_icon_url')),
-                                        ]),
-                                    Section::make(trans('admin/webhook.discord_embed.fields'))
-                                        ->collapsible()->collapsed()
-                                        ->schema([
-                                            Repeater::make('fields')
-                                                ->reorderable()
-                                                ->addActionLabel(trans('admin/webhook.discord_embed.add_field'))
-                                                ->collapsible()
-                                                ->schema([
-                                                    TextInput::make('name')
-                                                        ->live(debounce: 500)
-                                                        ->label(trans('admin/webhook.discord_embed.field_name'))
-                                                        ->required(),
-                                                    Textarea::make('value')
-                                                        ->live(debounce: 500)
-                                                        ->label(trans('admin/webhook.discord_embed.field_value'))
-                                                        ->rows(4)
-                                                        ->required(),
-                                                    Checkbox::make('inline')
-                                                        ->live(debounce: 500)
-                                                        ->label(trans('admin/webhook.discord_embed.inline_field')),
-                                                ]),
-                                        ]),
-                                ]),
-                        ]),
-
-                ]),
-        ];
+        return WebhookScope::tryFrom($scope ?? '') ?? WebhookScope::Global;
     }
 
     public static function sendHelpBanner(): void
     {
-        AlertBanner::make('discord_webhook_help')
+        AlertBanner::make('webhook_help')
             ->title(trans('admin/webhook.help'))
             ->body(trans('admin/webhook.help_text'))
             ->icon(TablerIcon::QuestionMark)

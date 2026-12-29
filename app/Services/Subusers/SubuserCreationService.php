@@ -7,6 +7,7 @@ use App\Events\Server\SubUserAdded;
 use App\Exceptions\Model\DataValidationException;
 use App\Exceptions\Service\Subuser\ServerSubuserExistsException;
 use App\Exceptions\Service\Subuser\UserIsServerOwnerException;
+use App\Facades\Activity;
 use App\Models\Server;
 use App\Models\Subuser;
 use App\Models\User;
@@ -16,9 +17,6 @@ use Throwable;
 
 class SubuserCreationService
 {
-    /**
-     * SubuserCreationService constructor.
-     */
     public function __construct(
         private ConnectionInterface $connection,
         private UserCreationService $userCreationService,
@@ -67,6 +65,11 @@ class SubuserCreationService
             ]);
 
             event(new SubUserAdded($subuser));
+
+            Activity::event('server:subuser.create')
+                ->subject($user)
+                ->property(['email' => $email, 'permissions' => $cleanedPermissions])
+                ->log();
 
             return $subuser;
         });

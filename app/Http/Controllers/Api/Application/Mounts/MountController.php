@@ -2,25 +2,25 @@
 
 namespace App\Http\Controllers\Api\Application\Mounts;
 
+use App\Data\Api\Application\EggData;
+use App\Data\Api\Application\MountData;
+use App\Data\Api\Application\NodeData;
+use App\Data\Api\Application\ServerData;
 use App\Exceptions\Model\DataValidationException;
 use App\Exceptions\Service\HasActiveServersException;
 use App\Http\Controllers\Api\Application\ApplicationApiController;
-use App\Http\Requests\Api\Application\Eggs\GetEggsRequest;
 use App\Http\Requests\Api\Application\Mounts\DeleteMountRelationRequest;
 use App\Http\Requests\Api\Application\Mounts\DeleteMountRequest;
+use App\Http\Requests\Api\Application\Mounts\GetMountEggsRequest;
+use App\Http\Requests\Api\Application\Mounts\GetMountNodesRequest;
 use App\Http\Requests\Api\Application\Mounts\GetMountRequest;
+use App\Http\Requests\Api\Application\Mounts\GetMountServersRequest;
 use App\Http\Requests\Api\Application\Mounts\StoreMountRequest;
 use App\Http\Requests\Api\Application\Mounts\UpdateMountEggsRequest;
 use App\Http\Requests\Api\Application\Mounts\UpdateMountNodesRequest;
 use App\Http\Requests\Api\Application\Mounts\UpdateMountRequest;
 use App\Http\Requests\Api\Application\Mounts\UpdateMountServersRequest;
-use App\Http\Requests\Api\Application\Nodes\GetNodesRequest;
-use App\Http\Requests\Api\Application\Servers\GetServerRequest;
 use App\Models\Mount;
-use App\Transformers\Api\Application\EggTransformer;
-use App\Transformers\Api\Application\MountTransformer;
-use App\Transformers\Api\Application\NodeTransformer;
-use App\Transformers\Api\Application\ServerTransformer;
 use Illuminate\Http\JsonResponse;
 use Ramsey\Uuid\Uuid;
 use Spatie\QueryBuilder\QueryBuilder;
@@ -38,12 +38,12 @@ class MountController extends ApplicationApiController
     public function index(GetMountRequest $request): array
     {
         $mounts = QueryBuilder::for(Mount::class)
-            ->allowedFilters(['uuid', 'name'])
-            ->allowedSorts(['id', 'uuid'])
+            ->allowedFilters('uuid', 'name')
+            ->allowedSorts('id', 'uuid')
             ->paginate($request->query('per_page') ?? 50);
 
-        return $this->fractal->collection($mounts)
-            ->transformWith($this->getTransformer(MountTransformer::class))
+        return $this->response->collection($mounts)
+            ->transformWith(MountData::class)
             ->toArray();
     }
 
@@ -56,8 +56,8 @@ class MountController extends ApplicationApiController
      */
     public function view(GetMountRequest $request, Mount $mount): array
     {
-        return $this->fractal->item($mount)
-            ->transformWith($this->getTransformer(MountTransformer::class))
+        return $this->response->item($mount)
+            ->transformWith(MountData::class)
             ->toArray();
     }
 
@@ -77,8 +77,8 @@ class MountController extends ApplicationApiController
         $model->saveOrFail();
         $mount = $model->fresh();
 
-        return $this->fractal->item($mount)
-            ->transformWith($this->getTransformer(MountTransformer::class))
+        return $this->response->item($mount)
+            ->transformWith(MountData::class)
             ->addMeta([
                 'resource' => route('api.application.mounts.view', [
                     'mount' => $mount->id,
@@ -100,8 +100,8 @@ class MountController extends ApplicationApiController
     {
         $mount->forceFill($request->validated())->save();
 
-        return $this->fractal->item($mount)
-            ->transformWith($this->getTransformer(MountTransformer::class))
+        return $this->response->item($mount)
+            ->transformWith(MountData::class)
             ->toArray();
     }
 
@@ -125,36 +125,44 @@ class MountController extends ApplicationApiController
     /**
      * List assigned eggs
      *
+     * Return the eggs the selected mount is assigned to. Servers may only use the mount when
+     * their egg appears in this list.
+     *
      * @return array<array-key, mixed>
      */
-    public function getEggs(GetEggsRequest $request, Mount $mount): array
+    public function getEggs(GetMountEggsRequest $request, Mount $mount): array
     {
-        return $this->fractal->collection($mount->eggs)
-            ->transformWith($this->getTransformer(EggTransformer::class))
+        return $this->response->collection($mount->eggs)
+            ->transformWith(EggData::class)
             ->toArray();
     }
 
     /**
      * List assigned nodes
      *
+     * Return the nodes the selected mount is assigned to. The mount is only available to servers
+     * that live on one of these nodes.
+     *
      * @return array<array-key, mixed>
      */
-    public function getNodes(GetNodesRequest $request, Mount $mount): array
+    public function getNodes(GetMountNodesRequest $request, Mount $mount): array
     {
-        return $this->fractal->collection($mount->nodes)
-            ->transformWith($this->getTransformer(NodeTransformer::class))
+        return $this->response->collection($mount->nodes)
+            ->transformWith(NodeData::class)
             ->toArray();
     }
 
     /**
      * List assigned servers
      *
+     * Return the servers that currently have the selected mount attached.
+     *
      * @return array<array-key, mixed>
      */
-    public function getServers(GetServerRequest $request, Mount $mount): array
+    public function getServers(GetMountServersRequest $request, Mount $mount): array
     {
-        return $this->fractal->collection($mount->servers)
-            ->transformWith($this->getTransformer(ServerTransformer::class))
+        return $this->response->collection($mount->servers)
+            ->transformWith(ServerData::class)
             ->toArray();
     }
 
@@ -169,8 +177,8 @@ class MountController extends ApplicationApiController
     {
         $mount->eggs()->attach($request->validated('eggs'));
 
-        return $this->fractal->item($mount)
-            ->transformWith($this->getTransformer(MountTransformer::class))
+        return $this->response->item($mount)
+            ->transformWith(MountData::class)
             ->toArray();
     }
 
@@ -185,8 +193,8 @@ class MountController extends ApplicationApiController
     {
         $mount->nodes()->attach($request->validated('nodes'));
 
-        return $this->fractal->item($mount)
-            ->transformWith($this->getTransformer(MountTransformer::class))
+        return $this->response->item($mount)
+            ->transformWith(MountData::class)
             ->toArray();
     }
 
@@ -201,8 +209,8 @@ class MountController extends ApplicationApiController
     {
         $mount->servers()->attach($request->validated('servers'));
 
-        return $this->fractal->item($mount)
-            ->transformWith($this->getTransformer(MountTransformer::class))
+        return $this->response->item($mount)
+            ->transformWith(MountData::class)
             ->toArray();
     }
 

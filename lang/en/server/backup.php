@@ -12,6 +12,14 @@ return [
         'successful' => 'Successful',
         'failed' => 'Failed',
     ],
+    'notifications' => [
+        'action' => 'Notification Settings',
+        'toggle_manual' => 'Manual Backup Notifications',
+        'helper_manual' => 'Receive a notification and email when a manually created backup for this server completes or fails.',
+        'toggle_scheduled' => 'Scheduled Backup Notifications',
+        'helper_scheduled' => 'Receive a notification and email when a scheduled backup for this server completes or fails.',
+        'saved' => 'Notification Settings Updated',
+    ],
     'actions' => [
         'create' => [
             'title' => 'Create Backup',
@@ -23,6 +31,8 @@ return [
             'ignored' => 'Ignored Files & Directories',
             'locked' => 'Locked?',
             'lock_helper' => 'Prevents this backup from being deleted until explicitly unlocked.',
+            'include_config' => 'Include .pelicanconfig?',
+            'include_config_helper' => 'Stores the server settings (egg, image, limits, ports and visible variables) with the backup so an administrator can create a new server from it.',
         ],
         'lock' => [
             'lock' => 'Lock',

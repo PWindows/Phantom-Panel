@@ -5,6 +5,7 @@ return [
     'node' => [
         'servers_attached' => 'Une node ne doit avoir aucun serveur lié pour être supprimé.',
         'error_connecting' => 'Erreur de connexion au :node',
+        'not_viable' => 'Le nœud :node n\'a pas assez de ressources libres pour accepter ce serveur.',
         'daemon_off_config_updated' => 'La configuration du daemon <strong>a été mis à jour</strong>, cependant, une erreur s\'est produite lors de la tentative de mise à jour automatique du fichier de configuration sur le daemon. Vous devrez mettre à jour manuellement le fichier de configuration (core.json) pour qu\'il puisse appliquer ces modifications.',
     ],
     'allocations' => [
@@ -60,5 +61,11 @@ return [
     ],
     'server' => [
         'marked_as_failed' => 'Ce serveur n\'a pas encore terminé son processus d\'installation, veuillez réessayer plus tard.',
+        'file_too_large' => 'Le fichier que vous essayez d\'ouvrir est trop volumineux pour être affiché dans l\'éditeur de fichiers.',
+        'state_conflict' => 'Ce serveur est actuellement en état non pris en charge, veuillez réessayer plus tard.',
+        'suspended' => 'Ce serveur est actuellement suspendu et la fonctionnalité demandée est indisponible.',
+        'maintenance' => 'Le noeud de ce serveur est actuellement en maintenance et la fonctionnalité demandée est indisponible.',
+        'restoring_backup' => 'Ce serveur est en cours de restauration à partir d\'une sauvegarde, veuillez réessayer plus tard.',
+        'transferring' => 'Ce serveur est en cours de transfert vers une nouvelle machine, veuillez réessayer plus tard.',
     ],
 ];

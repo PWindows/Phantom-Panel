@@ -18,6 +18,11 @@ class GetUserPermissionsService
      */
     public function handle(Server $server, User $user): array
     {
+        // These go to the daemon, which would otherwise let demo visitors use the console and power buttons.
+        if (config('panel.demo')) {
+            return array_values(array_filter(SubuserPermission::readOnly(), fn (string $permission) => $user->can($permission, $server)));
+        }
+
         $isOwner = $user->id === $server->owner_id;
         $isAdmin = $user->isAdmin() && ($user->can('view', $server) || $user->can('update', $server));
 
@@ -37,7 +42,7 @@ class GetUserPermissionsService
 
         /** @var Subuser|null $subuser */
         $subuser = $server->subusers()->where('user_id', $user->id)->first();
-        $subuserPermissions = $subuser !== null ? $subuser->permissions : [];
+        $subuserPermissions = $subuser !== null ? ($subuser->permissions ?? []) : [];
 
         if ($isAdmin) {
             return array_unique(array_merge(

@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands\Environment;
 
+use App\Enums\DatabaseDriver;
 use App\Traits\EnvironmentWriterTrait;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Console\Kernel;
@@ -12,18 +13,12 @@ class DatabaseSettingsCommand extends Command
 {
     use EnvironmentWriterTrait;
 
-    public const DATABASE_DRIVERS = [
-        'sqlite' => 'SQLite (recommended)',
-        'mariadb' => 'MariaDB',
-        'mysql' => 'MySQL',
-        'pgsql' => 'PostgreSQL',
-    ];
-
     protected $description = 'Configure database settings for the Panel.';
 
     protected $signature = 'p:environment:database
                             {--driver= : The database driver backend to use.}
                             {--database= : The database to use.}
+                            {--schema= : The schema to use for the PostgreSQL database.}
                             {--host= : The connection address for the MySQL/ MariaDB/ PostgreSQL server.}
                             {--port= : The connection port for the MySQL/ MariaDB/ PostgreSQL server.}
                             {--username= : Username to use when connecting to the MySQL/ MariaDB/ PostgreSQL server.}
@@ -32,9 +27,6 @@ class DatabaseSettingsCommand extends Command
     /** @var array<array-key, mixed> */
     protected array $variables = [];
 
-    /**
-     * DatabaseSettingsCommand constructor.
-     */
     public function __construct(private DatabaseManager $database, private Kernel $console)
     {
         parent::__construct();
@@ -45,6 +37,13 @@ class DatabaseSettingsCommand extends Command
      */
     public function handle(): int
     {
+        $driver = $this->option('driver');
+        if ($driver !== null && (!is_string($driver) || DatabaseDriver::tryFrom($driver) === null)) {
+            $this->error(sprintf('Unsupported database driver [%s].', is_scalar($driver) ? $driver : get_debug_type($driver)));
+
+            return self::FAILURE;
+        }
+
         $this->error('Changing the database driver will NOT move any database data!');
         $this->error('Please make sure you made a database backup first!');
         $this->error('After changing the driver you will have to manually move the old data to the new database.');
@@ -53,10 +52,11 @@ class DatabaseSettingsCommand extends Command
         }
 
         $selected = config('database.default', 'sqlite');
-        $this->variables['DB_CONNECTION'] = $this->option('driver') ?? $this->choice(
+        $databaseDrivers = DatabaseDriver::options(recommendSQLite: true);
+        $this->variables['DB_CONNECTION'] = $driver ?? $this->choice(
             'Database Driver',
-            self::DATABASE_DRIVERS,
-            array_key_exists($selected, self::DATABASE_DRIVERS) ? $selected : null
+            $databaseDrivers,
+            array_key_exists($selected, $databaseDrivers) ? $selected : null
         );
 
         if ($this->variables['DB_CONNECTION'] === 'mysql') {
@@ -196,6 +196,11 @@ class DatabaseSettingsCommand extends Command
                 config('database.connections.pgsql.database', 'panel')
             );
 
+            $this->variables['DB_SCHEMA'] = $this->option('schema') ?? $this->ask(
+                'Database Schema',
+                config('database.connections.pgsql.search_path', 'public')
+            );
+
             $this->output->note(trans('commands.database_settings.DB_USERNAME_note'));
             $this->variables['DB_USERNAME'] = $this->option('username') ?? $this->ask(
                 'Database Username',
@@ -224,7 +229,7 @@ class DatabaseSettingsCommand extends Command
                     'charset' => 'utf8',
                     'prefix' => '',
                     'prefix_indexes' => true,
-                    'search_path' => 'public',
+                    'search_path' => $this->variables['DB_SCHEMA'],
                     'sslmode' => 'prefer',
                 ]);
 

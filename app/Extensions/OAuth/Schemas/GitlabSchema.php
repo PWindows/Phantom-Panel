@@ -9,6 +9,7 @@ use Filament\Infolists\Components\TextEntry;
 use Filament\Schemas\Components\Wizard\Step;
 use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\HtmlString;
+use Laravel\Socialite\Contracts\User as OAuthUser;
 
 final class GitlabSchema extends OAuthSchema
 {
@@ -20,7 +21,7 @@ final class GitlabSchema extends OAuthSchema
     public function getServiceConfig(): array
     {
         return array_merge(parent::getServiceConfig(), [
-            'host' => env('OAUTH_GITLAB_HOST'),
+            'host' => config('extensions.OAUTH_GITLAB_HOST'),
         ]);
     }
 
@@ -33,7 +34,7 @@ final class GitlabSchema extends OAuthSchema
                 ->columnSpan(2)
                 ->url()
                 ->autocomplete(false)
-                ->default(env('OAUTH_GITLAB_HOST')),
+                ->default(config('extensions.OAUTH_GITLAB_HOST')),
         ]);
     }
 
@@ -63,5 +64,11 @@ final class GitlabSchema extends OAuthSchema
     public function getHexColor(): string
     {
         return '#fca326';
+    }
+
+    public function isEmailVerified(OAuthUser $oauthUser): bool
+    {
+        // GitLab sends no verification flag; `confirmed_at` stays empty until the account email is confirmed
+        return !empty(data_get($oauthUser, 'confirmed_at'));
     }
 }

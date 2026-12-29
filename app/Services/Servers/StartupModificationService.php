@@ -15,9 +15,6 @@ class StartupModificationService
 {
     use HasUserLevels;
 
-    /**
-     * StartupModificationService constructor.
-     */
     public function __construct(private ConnectionInterface $connection, private VariableValidatorService $validatorService) {}
 
     /**
@@ -59,7 +56,7 @@ class StartupModificationService
             //
             // TODO: this seems like a red-flag for the code powering the relationship
             //  that should be looked into more.
-            return $server->fresh();
+            return $server->fresh() ?? $server;
         });
     }
 

@@ -124,7 +124,7 @@ class ActivityLogService
     public function withRequestMetadata(): self
     {
         return $this->property([
-            'ip' => Request::getClientIp(),
+            'ip' => config('panel.demo') ? '132.132.132.132' : Request::getClientIp(),
             'useragent' => Request::userAgent(),
         ]);
     }
@@ -202,7 +202,7 @@ class ActivityLogService
         }
 
         $this->activity = new ActivityLog([
-            'ip' => Request::ip(),
+            'ip' => config('panel.demo') ? '132.132.132.132' : Request::ip(),
             'properties' => Collection::make([]),
             'api_key_id' => $this->targetable->apiKeyId(),
         ]);
@@ -233,17 +233,19 @@ class ActivityLogService
     {
         Assert::notNull($this->activity);
 
-        $response = $this->connection->transaction(function () {
-            $this->activity->save();
+        $activity = $this->activity;
+
+        $response = $this->connection->transaction(function () use ($activity) {
+            $activity->save();
 
             foreach ($this->subjects as $subject) {
-                $this->activity->subjects()->forceCreate([
+                $activity->subjects()->forceCreate([
                     'subject_id' => $subject->getKey(),
                     'subject_type' => $subject->getMorphClass(),
                 ]);
             }
 
-            return $this->activity;
+            return $activity;
         });
 
         Event::dispatch(new ActivityLogged($response));

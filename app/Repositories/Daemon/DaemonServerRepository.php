@@ -4,6 +4,7 @@ namespace App\Repositories\Daemon;
 
 use App\Enums\ContainerStatus;
 use App\Enums\HttpStatusCode;
+use App\Facades\Activity;
 use Exception;
 use Filament\Notifications\Notification;
 use Illuminate\Http\Client\ConnectionException;
@@ -17,10 +18,21 @@ class DaemonServerRepository extends DaemonRepository
      *
      * @return array<string, mixed>
      */
-    public function getDetails(): array
+    public function getDetails(int $timeout = 1): array
+    {
+        return $this->getDetailsIfAnswered($timeout) ?? ['state' => ContainerStatus::Missing->value];
+    }
+
+    /**
+     * Like getDetails(), but returns null when the daemon didn't answer, so callers can tell a daemon
+     * that is down apart from a server it doesn't have.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function getDetailsIfAnswered(int $timeout = 1): ?array
     {
         try {
-            return $this->getHttpClient()->connectTimeout(1)->timeout(1)->get("/api/servers/{$this->server->uuid}")->throw()->json();
+            return $this->getHttpClient()->connectTimeout($timeout)->timeout($timeout)->get("/api/servers/{$this->server->uuid}")->throw()->json();
         } catch (RequestException $exception) {
             $cfId = $exception->response->header('Cf-Ray');
             $cfCache = $exception->response->header('Cf-Cache-Status');
@@ -37,11 +49,73 @@ class DaemonServerRepository extends DaemonRepository
                     ->danger()
                     ->send();
             }
+
+            // The daemon answered, it just doesn't have the server.
+            if ($exception->response->notFound()) {
+                return ['state' => ContainerStatus::Missing->value];
+            }
         } catch (Exception $exception) {
             report($exception);
         }
 
-        return ['state' => ContainerStatus::Missing->value];
+        return null;
+    }
+
+    /**
+     * Returns the state of the server, or null if the daemon couldn't say. Unlike getDetails(), this
+     * tells a server that isn't on the daemon (Missing) apart from a daemon that isn't answering.
+     */
+    public function getState(int $timeout = 1): ?ContainerStatus
+    {
+        try {
+            $response = $this->getHttpClient()->connectTimeout($timeout)->timeout($timeout)->get("/api/servers/{$this->server->uuid}");
+        } catch (RequestException $exception) {
+            return $exception->response->notFound() ? ContainerStatus::Missing : null;
+        } catch (ConnectionException) {
+            return null;
+        }
+
+        return ContainerStatus::tryFrom($response->json('state') ?? '');
+    }
+
+    /**
+     * Returns the state and utilization of every server on the node in one request, keyed by uuid.
+     * Null when the daemon didn't answer with a server list, so callers can tell that apart from a
+     * node without servers.
+     *
+     * @return array<string, array{state: ContainerStatus, utilization: array<string, mixed>}>|null
+     */
+    public function getAllDetails(int $timeout = 5, ?int $connectTimeout = null): ?array
+    {
+        try {
+            $servers = $this->getHttpClient()->connectTimeout($connectTimeout ?? $timeout)->timeout($timeout)->get('/api/servers')->throw()->json();
+        } catch (Exception $exception) {
+            report($exception);
+
+            return null;
+        }
+
+        if (!is_array($servers) || !array_is_list($servers)) {
+            return null;
+        }
+
+        return collect($servers)
+            ->filter(fn ($server) => isset($server['configuration']['uuid']))
+            ->mapWithKeys(fn (array $server) => [$server['configuration']['uuid'] => [
+                'state' => ContainerStatus::tryFrom($server['state'] ?? '') ?? ContainerStatus::Missing,
+                'utilization' => $server['utilization'] ?? [],
+            ]])
+            ->all();
+    }
+
+    /**
+     * Returns the state of all servers on the node in one request. Empty if the daemon can't be reached.
+     *
+     * @return array<string, ContainerStatus> keyed by server uuid
+     */
+    public function getStates(int $timeout = 5): array
+    {
+        return array_map(fn (array $server) => $server['state'], $this->getAllDetails($timeout) ?? []);
     }
 
     /**
@@ -72,9 +146,9 @@ class DaemonServerRepository extends DaemonRepository
      *
      * @throws ConnectionException
      */
-    public function delete(): void
+    public function delete(bool $keepBackups = false): void
     {
-        $this->getHttpClient()->delete("/api/servers/{$this->server->uuid}");
+        $this->getHttpClient()->delete("/api/servers/{$this->server->uuid}" . ($keepBackups ? '?keep_backups=1' : ''));
     }
 
     /**
@@ -118,14 +192,7 @@ class DaemonServerRepository extends DaemonRepository
         // Destination node
         $this->setNode($transfer->newNode);
 
-        $this->getHttpClient()->delete('/api/transfer', [
-            'json' => [
-                'server_id' => $this->server->uuid,
-                'server' => [
-                    'uuid' => $this->server->uuid,
-                ],
-            ],
-        ]);
+        $this->getHttpClient()->delete("/api/transfers/{$this->server->uuid}");
     }
 
     /**
@@ -154,10 +221,8 @@ class DaemonServerRepository extends DaemonRepository
     public function deauthorize(string $user): void
     {
         $this->getHttpClient()->post('/api/deauthorize-user', [
-            'json' => [
-                'user' => $user,
-                'servers' => $this->server ? [$this->server->uuid] : [],
-            ],
+            'user' => $user,
+            'servers' => isset($this->server) ? [$this->server->uuid] : [],
         ]);
     }
 
@@ -176,8 +241,12 @@ class DaemonServerRepository extends DaemonRepository
      */
     public function power(string $action): Response
     {
-        return $this->getHttpClient()->post("/api/servers/{$this->server->uuid}/power",
+        $response = $this->getHttpClient()->post("/api/servers/{$this->server->uuid}/power",
             ['action' => $action],
         );
+
+        Activity::event(strtolower("server:power.$action"))->subject($this->server)->log();
+
+        return $response;
     }
 }

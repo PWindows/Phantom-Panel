@@ -4,18 +4,22 @@ namespace App\Providers\Filament;
 
 use App\Enums\CustomizationKey;
 use App\Enums\TablerIcon;
+use App\Filament\Components\Actions\CopyAction;
 use App\Livewire\Passkeys;
+use Carbon\CarbonInterface;
 use Filament\Actions\Action;
+use Filament\Actions\AssociateAction;
 use Filament\Actions\CreateAction;
 use Filament\Actions\DeleteAction;
+use Filament\Actions\DissociateAction;
 use Filament\Actions\EditAction;
 use Filament\Actions\View\ActionsIconAlias;
 use Filament\Actions\ViewAction;
 use Filament\Forms\Components\Field;
+use Filament\Forms\Components\FileUpload;
 use Filament\Forms\Components\KeyValue;
 use Filament\Forms\Components\Repeater;
 use Filament\Forms\Components\Select;
-use Filament\Forms\Components\TextInput\Actions\CopyAction;
 use Filament\Forms\Components\TextInput\Actions\HidePasswordAction;
 use Filament\Forms\Components\TextInput\Actions\ShowPasswordAction;
 use Filament\Forms\View\FormsIconAlias;
@@ -27,6 +31,7 @@ use Filament\Support\Facades\FilamentColor;
 use Filament\Support\Facades\FilamentIcon;
 use Filament\Support\Facades\FilamentView;
 use Filament\Support\View\SupportIconAlias;
+use Filament\Tables\Columns\SelectColumn;
 use Filament\Tables\View\TablesIconAlias;
 use Filament\View\PanelsIconAlias;
 use Filament\View\PanelsRenderHook;
@@ -52,7 +57,6 @@ class FilamentServiceProvider extends ServiceProvider
             'primary' => Color::Blue,
             'success' => Color::Green,
             'warning' => Color::Amber,
-            'blurple' => Color::hex('#5865F2'),
         ]);
 
         FilamentView::registerRenderHook(
@@ -62,7 +66,10 @@ class FilamentServiceProvider extends ServiceProvider
 
         $appName = config('app.name', 'Pelican');
 
-        if (strtolower($appName) !== 'pelican') {
+        if (config('panel.demo')) {
+            $time = now()->setMinute(0)->addHour()->diffForHumans(syntax: CarbonInterface::DIFF_ABSOLUTE);
+            $appName = "{$appName} - Reset in {$time}";
+        } elseif (strtolower($appName) !== 'pelican') {
             $appName = "{$appName} - Powered by Pelican";
         }
 
@@ -103,6 +110,8 @@ class FilamentServiceProvider extends ServiceProvider
         });
 
         Select::configureUsing(fn (Select $select) => $select->native(false));
+
+        SelectColumn::configureUsing(fn (SelectColumn $select) => $select->native(false));
 
         KeyValue::configureUsing(fn (KeyValue $keyValue) => $keyValue
             ->addAction(function (Action $action) {
@@ -197,6 +206,30 @@ class FilamentServiceProvider extends ServiceProvider
             }
         });
 
+        AssociateAction::configureUsing(function (AssociateAction $action) {
+            $action->icon(TablerIcon::Link);
+            $action->tooltip(fn () => $action->getLabel());
+            $action->hiddenLabel();
+            $action->iconSize(IconSize::Large);
+
+            if (user()?->getCustomization(CustomizationKey::ButtonStyle)) {
+                $action->iconButton();
+                $action->iconSize(IconSize::ExtraLarge);
+            }
+        });
+
+        DissociateAction::configureUsing(function (DissociateAction $action) {
+            $action->icon(TablerIcon::Unlink);
+            $action->tooltip(fn () => $action->getLabel());
+            $action->hiddenLabel();
+            $action->iconSize(IconSize::Large);
+
+            if (user()?->getCustomization(CustomizationKey::ButtonStyle)) {
+                $action->iconButton();
+                $action->iconSize(IconSize::ExtraLarge);
+            }
+        });
+
         Action::configureUsing(function (Action $action) {
             $action->iconSize(IconSize::Large);
 
@@ -218,6 +251,7 @@ class FilamentServiceProvider extends ServiceProvider
                 $excludeActions = [
                     'profile',
                     'logout',
+                    'continue', // 2fa setup page
                     'start',
                     'stop',
                     'restart',
@@ -238,6 +272,10 @@ class FilamentServiceProvider extends ServiceProvider
                 $action->iconButton();
                 $action->iconSize(IconSize::ExtraLarge);
             }
+        });
+
+        FileUpload::configureUsing(function (FileUpload $fileUpload) {
+            $fileUpload->preventFilePathTampering();
         });
 
         FilamentIcon::register([
@@ -283,6 +321,11 @@ class FilamentServiceProvider extends ServiceProvider
             FormsIconAlias::COMPONENTS_REPEATER_ACTIONS_REORDER => TablerIcon::ArrowsSort,
 
             SchemaIconAlias::COMPONENTS_WIZARD_COMPLETED_STEP => TablerIcon::Check,
+
+            SchemaIconAlias::COMPONENTS_CALLOUT_INFO => TablerIcon::InfoCircle,
+            SchemaIconAlias::COMPONENTS_CALLOUT_SUCCESS => TablerIcon::CircleCheck,
+            SchemaIconAlias::COMPONENTS_CALLOUT_WARNING => TablerIcon::AlertTriangle,
+            SchemaIconAlias::COMPONENTS_CALLOUT_DANGER => TablerIcon::AlertCircle,
         ]);
         Livewire::component('filament-passkeys', Passkeys::class);
     }

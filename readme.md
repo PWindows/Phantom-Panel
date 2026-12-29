@@ -1,4 +1,4 @@
-<img width="20%" src="https://raw.githubusercontent.com/pelican-dev/panel/main/public/pelican.svg" alt="logo">
+<img width="20%" src="https://raw.githubusercontent.com/pelican/panel/main/public/pelican.svg" alt="logo">
 
 # Phantom Panel
 

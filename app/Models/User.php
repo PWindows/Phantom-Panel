@@ -4,11 +4,13 @@ namespace App\Models;
 
 use App\Contracts\Validatable;
 use App\Enums\CustomizationKey;
+use App\Enums\ServerUserSettingKey;
 use App\Enums\SubuserPermission;
 use App\Events\User\Deleting;
 use App\Exceptions\DisplayException;
 use App\Extensions\Avatar\AvatarService;
 use App\Models\Traits\HasAccessTokens;
+use App\Services\Helpers\LanguageService;
 use App\Traits\HasValidation;
 use BackedEnum;
 use DateTimeZone;
@@ -40,12 +42,14 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Context;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\In;
 use Laravel\Passkeys\Contracts\PasskeyUser;
 use Laravel\Passkeys\PasskeyAuthenticatable;
 use ResourceBundle;
 use Spatie\Permission\Models\Permission;
+use Spatie\Permission\PermissionRegistrar;
 use Spatie\Permission\Traits\HasRoles;
 
 /**
@@ -56,6 +60,7 @@ use Spatie\Permission\Traits\HasRoles;
  * @property string $email
  * @property string $password
  * @property string|null $remember_token
+ * @property bool $legacy_remember
  * @property string $language
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
@@ -81,11 +86,14 @@ use Spatie\Permission\Traits\HasRoles;
  * @property-read \Illuminate\Database\Eloquent\Collection<int, Server> $servers
  * @property-read int|null $servers_count
  * @property-read \Illuminate\Database\Eloquent\Collection<int, UserSSHKey> $sshKeys
+ * @property-read \Illuminate\Database\Eloquent\Collection<int, UserSession> $sessions
  * @property-read int|null $ssh_keys_count
  * @property-read \Illuminate\Database\Eloquent\Collection<int, Server> $subServers
  * @property-read int|null $sub_servers_count
  * @property-read \Illuminate\Database\Eloquent\Collection<int, Subuser> $subusers
  * @property-read int|null $subusers_count
+ * @property-read \Illuminate\Database\Eloquent\Collection<int, ServerUserSettings> $serverSettings
+ * @property-read int|null $server_settings_count
  * @property-read \Illuminate\Database\Eloquent\Collection<int, ApiKey> $tokens
  * @property-read int|null $tokens_count
  *
@@ -158,7 +166,10 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
     /**
      * The attributes excluded from the model's JSON form.
      */
-    protected $hidden = ['password', 'remember_token', 'mfa_app_secret', 'mfa_app_recovery_codes', 'oauth'];
+    protected $hidden = ['password', 'remember_token', 'legacy_remember', 'mfa_app_secret', 'mfa_app_recovery_codes', 'oauth'];
+
+    /** @var array<string, int[]|null> */
+    protected array $restrictedNodeIdsCache = [];
 
     /**
      * Default values for specific fields in the database.
@@ -197,12 +208,15 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
         'customization.console_graph_period' => ['integer', 'min:1'],
         'customization.top_navigation' => ['boolean'],
         'customization.dashboard_layout' => ['string', 'in:grid,table'],
+        'customization.theme' => ['string'],
+        'customization.servers_per_page' => ['integer', 'min:0'],
     ];
 
     protected function casts(): array
     {
         return [
             'is_managed_externally' => 'boolean',
+            'legacy_remember' => 'boolean',
             'mfa_app_secret' => 'encrypted',
             'mfa_app_recovery_codes' => 'encrypted:array',
             'mfa_email_enabled' => 'boolean',
@@ -248,6 +262,17 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
         return $rules;
     }
 
+    /**
+     * A saved language can stop being available, e.g. when its plugin is removed,
+     * so fall back to the default locale when reading it.
+     */
+    public function language(): Attribute
+    {
+        return Attribute::make(
+            get: fn (?string $value) => $value && App::call(fn (LanguageService $service) => $service->isLanguageAvailable($value)) ? $value : config('app.locale', 'en'),
+        );
+    }
+
     public function username(): Attribute
     {
         return Attribute::make(
@@ -272,20 +297,34 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
         return $this->hasMany(Server::class, 'owner_id');
     }
 
-    public function apiKeys(): HasMany
+    /** @return HasMany<ApiKey, $this> */
+    public function apiKeys(?int $type = ApiKey::TYPE_ACCOUNT): HasMany
     {
         return $this->hasMany(ApiKey::class)
-            ->where('key_type', ApiKey::TYPE_ACCOUNT);
+            ->where('key_type', $type);
     }
 
+    /** @return HasMany<UserSSHKey, $this> */
     public function sshKeys(): HasMany
     {
         return $this->hasMany(UserSSHKey::class);
     }
 
     /**
+     * Devices this user is signed in on.
+     *
+     * @return HasMany<UserSession, $this>
+     */
+    public function sessions(): HasMany
+    {
+        return $this->hasMany(UserSession::class);
+    }
+
+    /**
      * Returns all the activity logs where this user is the subject — not to
      * be confused by activity logs where this user is the _actor_.
+     *
+     * @return MorphToMany<ActivityLog, $this>
      */
     public function activity(): MorphToMany
     {
@@ -332,13 +371,40 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
             return Node::query();
         }
 
-        // Check if there are no restrictions from any role
-        $roleIds = $this->roles()->pluck('id');
-        if (!NodeRole::whereIn('role_id', $roleIds)->exists()) {
-            return Node::query();
+        $nodeIds = $this->restrictedNodeIds();
+
+        return $nodeIds === null ? Node::query() : Node::whereIn('id', $nodeIds);
+    }
+
+    /**
+     * Node ids the given roles (by default the user's own) are limited to, or null when no role restricts nodes.
+     * Empty when the nodes of a limited role were all deleted.
+     * Cached per role set, since policies call this once per row.
+     *
+     * @param  Collection<int, Role>|null  $roles
+     * @return int[]|null
+     */
+    protected function restrictedNodeIds(?Collection $roles = null): ?array
+    {
+        $roles ??= $this->roles;
+        $roleIds = $roles->pluck('id')->sort()->values()->all();
+        $key = implode(',', $roleIds);
+
+        if (!array_key_exists($key, $this->restrictedNodeIdsCache)) {
+            $nodeIds = NodeRole::whereIn('role_id', $roleIds)->distinct()->pluck('node_id')->all();
+            $restricted = $nodeIds !== [] || $roles->contains('restricted_to_nodes', true);
+            $this->restrictedNodeIdsCache[$key] = $restricted ? $nodeIds : null;
         }
 
-        return Node::whereHas('roles', fn (Builder $builder) => $builder->whereIn('roles.id', $roleIds));
+        return $this->restrictedNodeIdsCache[$key];
+    }
+
+    /**
+     * Whether the user's roles limit them to certain nodes.
+     */
+    public function isNodeRestricted(): bool
+    {
+        return !$this->isRootAdmin() && $this->restrictedNodeIds() !== null;
     }
 
     public function subusers(): HasMany
@@ -351,6 +417,30 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
         return $this->belongsToMany(Server::class, 'subusers');
     }
 
+    /** @return HasMany<ServerUserSettings, $this> */
+    public function serverSettings(): HasMany
+    {
+        return $this->hasMany(ServerUserSettings::class);
+    }
+
+    public function getServerSetting(Server $server, ServerUserSettingKey $key): string|int|bool
+    {
+        $settings = $this->serverSettings()->where('server_id', $server->id)->first()->settings ?? [];
+
+        return $settings[$key->value] ?? $key->getDefaultValue();
+    }
+
+    public function updateServerSetting(Server $server, ServerUserSettingKey $key, string|int|bool $value): void
+    {
+        $row = $this->serverSettings()->firstOrNew(['server_id' => $server->id]);
+
+        $settings = $row->settings ?? [];
+        $settings[$key->value] = $value;
+
+        $row->settings = array_intersect_key($settings, ServerUserSettingKey::getDefaultSettings());
+        $row->save();
+    }
+
     /** @return ($key is null ? array<string, string|int|bool> : string|int|bool) */
     public function getCustomization(?CustomizationKey $key = null): array|string|int|bool|null
     {
@@ -360,9 +450,34 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
         return !$key ? $customization : $customization[$key->value];
     }
 
+    public function setCustomization(CustomizationKey $key, string|int|bool $value): void
+    {
+        DB::transaction(function () use ($key, $value) {
+            // Re-read the raw stored data under lock so concurrent updates to other
+            // keys aren't lost, and merge into it rather than getCustomization(),
+            // which mixes in enum defaults that don't all pass this model's
+            // validation rules.
+            $raw = static::query()->whereKey($this->getKey())->lockForUpdate()->value('customization');
+            $customization = (is_string($raw) ? json_decode($raw, true) : $raw) ?? [];
+            $customization[$key->value] = $value;
+
+            $this->update(['customization' => $customization]);
+        });
+    }
+
     protected function hasPermission(Server $server, string $permission = ''): bool
     {
-        if ($this->canned('update', $server) || $server->owner_id === $this->id) {
+        // The demo accounts are shared publicly, so nobody may change a server, not even its owner.
+        if (config('panel.demo') && !in_array($permission, SubuserPermission::readOnly(), true)) {
+            return false;
+        }
+
+        if ($server->owner_id === $this->id) {
+            return true;
+        }
+
+        // Admins with "update server" get every permission. This is the expensive check, so share it across permissions.
+        if (Context::remember("users.$this->id.servers.$server->id:update", fn () => $this->canned('update', $server))) {
             return true;
         }
 
@@ -423,7 +538,7 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
 
     public function isAdmin(): bool
     {
-        return $this->isRootAdmin() || ($this->roles()->count() >= 1 && $this->getAllPermissions()->count() >= 1);
+        return $this->isRootAdmin() || ($this->roles->isNotEmpty() && $this->getAllPermissions()->count() >= 1);
     }
 
     public function canAccessPanel(Panel $panel): bool
@@ -449,6 +564,74 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
         return App::call(fn (AvatarService $service) => $service->getAvatarUrl($this));
     }
 
+    /**
+     * Whether someone holding exactly these roles would have no more access than this user.
+     * Check the complete set of roles, since a missing role can lift a node limit.
+     *
+     * @param  Collection<int, Role>  $roles
+     */
+    public function canGrantRoles(Collection $roles): bool
+    {
+        if ($this->isRootAdmin()) {
+            return true;
+        }
+
+        if (!$this->holdsPermissionsOf($roles)) {
+            return false;
+        }
+
+        // Roles without any permission give no access to nodes either
+        return static::permissionNamesOf($roles)->isEmpty() || $this->coversNodesOf($roles);
+    }
+
+    /**
+     * Whether the user has every permission the given roles have.
+     *
+     * @param  Collection<int, Role>  $roles
+     */
+    public function holdsPermissionsOf(Collection $roles): bool
+    {
+        if ($this->isRootAdmin()) {
+            return true;
+        }
+
+        // The root admin role has no permissions of its own, it skips the checks
+        if ($roles->contains(fn (Role $role) => $role->isRootAdmin())) {
+            return false;
+        }
+
+        return static::permissionNamesOf($roles)->diff($this->getAllPermissions()->pluck('name'))->isEmpty();
+    }
+
+    /** @param  Collection<int, Role>  $roles */
+    protected function coversNodesOf(Collection $roles): bool
+    {
+        if (!$this->isNodeRestricted()) {
+            return true;
+        }
+
+        $nodeIds = $this->restrictedNodeIds($roles);
+
+        return $nodeIds !== null && array_diff($nodeIds, $this->restrictedNodeIds() ?? []) === [];
+    }
+
+    /**
+     * Read from the permission cache, so checking a list of users doesn't query or load relations for each.
+     *
+     * @param  Collection<int, Role>  $roles
+     * @return Collection<int, string>
+     */
+    protected static function permissionNamesOf(Collection $roles): Collection
+    {
+        $roleIds = $roles->pluck('id');
+
+        return App::make(PermissionRegistrar::class)->getPermissions()
+            ->filter(fn (Model $permission) => $permission->getRelationValue('roles')->pluck('id')->intersect($roleIds)->isNotEmpty())
+            ->pluck('name')
+            ->values()
+            ->toBase();
+    }
+
     public function canTarget(Model $model): bool
     {
         // Root admins can target everyone and everything
@@ -456,14 +639,23 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
             return true;
         }
 
-        // Make sure normal admins can't target root admins
+        // Make sure normal admins can't target root admins or anyone else with more access than themselves
         if ($model instanceof User) {
-            return !$model->isRootAdmin();
+            return $this->canGrantRoles($model->roles);
+        }
+
+        // A role can be assigned to anyone later, so its node limit counts even while it has no permissions
+        if ($model instanceof Role) {
+            $roles = collect([$model]);
+
+            return $this->holdsPermissionsOf($roles) && $this->coversNodesOf($roles);
         }
 
         // Make sure the user can only target accessible nodes
         if ($model instanceof Node) {
-            return $this->accessibleNodes()->where('id', $model->id)->exists();
+            $nodeIds = $this->restrictedNodeIds();
+
+            return $nodeIds === null || in_array($model->id, $nodeIds);
         }
 
         return false;
@@ -471,7 +663,8 @@ class User extends Model implements AuthenticatableContract, AuthorizableContrac
 
     public function getTenants(Panel $panel): array|Collection
     {
-        return $this->accessibleServers()->get();
+        // The tenant switcher reads each server's egg icon.
+        return $this->accessibleServers()->with('egg')->get();
     }
 
     public function canAccessTenant(Model $tenant): bool

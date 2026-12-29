@@ -2,11 +2,11 @@
 
 namespace App\Http\Controllers\Api\Client\Servers;
 
+use App\Data\Api\Client\SubuserData;
 use App\Enums\SubuserPermission;
 use App\Exceptions\Model\DataValidationException;
 use App\Exceptions\Service\Subuser\ServerSubuserExistsException;
 use App\Exceptions\Service\Subuser\UserIsServerOwnerException;
-use App\Facades\Activity;
 use App\Http\Controllers\Api\Client\ClientApiController;
 use App\Http\Requests\Api\Client\Servers\Subusers\DeleteSubuserRequest;
 use App\Http\Requests\Api\Client\Servers\Subusers\GetSubuserRequest;
@@ -18,7 +18,6 @@ use App\Models\User;
 use App\Services\Subusers\SubuserCreationService;
 use App\Services\Subusers\SubuserDeletionService;
 use App\Services\Subusers\SubuserUpdateService;
-use App\Transformers\Api\Client\SubuserTransformer;
 use Dedoc\Scramble\Attributes\Group;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -27,9 +26,6 @@ use Throwable;
 #[Group('Server - Subuser')]
 class SubuserController extends ClientApiController
 {
-    /**
-     * SubuserController constructor.
-     */
     public function __construct(
         private SubuserCreationService $creationService,
         private SubuserUpdateService $updateService,
@@ -47,8 +43,8 @@ class SubuserController extends ClientApiController
      */
     public function index(GetSubuserRequest $request, Server $server): array
     {
-        return $this->fractal->collection($server->subusers)
-            ->transformWith($this->getTransformer(SubuserTransformer::class))
+        return $this->response->collection($server->subusers->loadMissing('user'))
+            ->transformWith(SubuserData::class)
             ->toArray();
     }
 
@@ -63,8 +59,8 @@ class SubuserController extends ClientApiController
     {
         $subuser = $request->attributes->get('subuser');
 
-        return $this->fractal->item($subuser)
-            ->transformWith($this->getTransformer(SubuserTransformer::class))
+        return $this->response->item($subuser)
+            ->transformWith(SubuserData::class)
             ->toArray();
     }
 
@@ -87,13 +83,8 @@ class SubuserController extends ClientApiController
 
         $subuser = $this->creationService->handle($server, $email, $permissions);
 
-        Activity::event('server:subuser.create')
-            ->subject($subuser->user)
-            ->property(['email' => $email, 'permissions' => $subuser->permissions])
-            ->log();
-
-        return $this->fractal->item($subuser)
-            ->transformWith($this->getTransformer(SubuserTransformer::class))
+        return $this->response->item($subuser)
+            ->transformWith(SubuserData::class)
             ->toArray();
     }
 
@@ -113,8 +104,8 @@ class SubuserController extends ClientApiController
 
         $this->updateService->handle($subuser, $server, $this->getCleanedPermissions($request));
 
-        return $this->fractal->item($subuser->refresh())
-            ->transformWith($this->getTransformer(SubuserTransformer::class))
+        return $this->response->item($subuser->refresh())
+            ->transformWith(SubuserData::class)
             ->toArray();
     }
 

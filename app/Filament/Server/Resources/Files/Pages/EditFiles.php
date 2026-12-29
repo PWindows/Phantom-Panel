@@ -66,6 +66,17 @@ class EditFiles extends Page
     /** @var array<string, mixed>|null */
     public ?array $data = [];
 
+    public function getTitle(): string
+    {
+        // Shown in the browser tab, the page itself names the file in the editor's heading.
+        return basename($this->path);
+    }
+
+    public function getHeading(): string
+    {
+        return '';
+    }
+
     /**
      * @throws Throwable
      */
@@ -241,11 +252,16 @@ class EditFiles extends Page
             $resource::getUrl() => $resource::getBreadcrumb(),
         ];
 
+        $parts = explode('/', $this->path);
+        $fileName = array_pop($parts);
+
         $previousParts = '';
-        foreach (explode('/', $this->path) as $part) {
+        foreach ($parts as $part) {
             $previousParts = $previousParts . '/' . $part;
             $breadcrumbs[ListFiles::getUrl(['path' => ltrim($previousParts, '/')])] = $part;
         }
+
+        $breadcrumbs[] = $fileName;
 
         return $breadcrumbs;
     }

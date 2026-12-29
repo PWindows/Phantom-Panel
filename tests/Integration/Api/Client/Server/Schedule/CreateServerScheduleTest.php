@@ -4,6 +4,7 @@ namespace App\Tests\Integration\Api\Client\Server\Schedule;
 
 use App\Enums\SubuserPermission;
 use App\Models\Schedule;
+use App\Models\Subuser;
 use App\Tests\Integration\Api\Client\ClientApiIntegrationTestCase;
 use Illuminate\Http\Response;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -42,9 +43,42 @@ class CreateServerScheduleTest extends ClientApiIntegrationTestCase
         $this->assertSame('1', $schedule->cron_month);
         $this->assertSame('*', $schedule->cron_day_of_month);
         $this->assertSame('Test Schedule', $schedule->name);
+        $this->assertSame('UTC', $schedule->timezone);
 
         $this->assertJsonTransformedWith($response->json('attributes'), $schedule);
         $response->assertJsonCount(0, 'attributes.relationships.tasks.data');
+    }
+
+    /**
+     * Test that the cron of a new schedule is evaluated in the given timezone.
+     */
+    public function test_schedule_can_be_created_with_timezone(): void
+    {
+        [$user, $server] = $this->generateTestAccount();
+
+        $data = [
+            'name' => 'Test Schedule',
+            'minute' => '0',
+            'hour' => '5',
+            'day_of_month' => '*',
+            'month' => '*',
+            'day_of_week' => '*',
+        ];
+
+        $response = $this->actingAs($user)
+            ->postJson("/api/client/servers/$server->uuid/schedules", array_merge($data, ['timezone' => 'America/New_York']))
+            ->assertOk()
+            ->assertJsonPath('attributes.timezone', 'America/New_York');
+
+        /** @var Schedule $schedule */
+        $schedule = Schedule::query()->findOrFail($response->json('attributes.id'));
+        $this->assertSame('America/New_York', $schedule->timezone);
+        $this->assertSame('05:00', $schedule->next_run_at->timezone('America/New_York')->format('H:i'));
+
+        $this->actingAs($user)
+            ->postJson("/api/client/servers/$server->uuid/schedules", array_merge($data, ['timezone' => 'Not/AZone']))
+            ->assertUnprocessable()
+            ->assertJsonPath('errors.0.meta.source_field', 'timezone');
     }
 
     /**
@@ -88,6 +122,29 @@ class CreateServerScheduleTest extends ClientApiIntegrationTestCase
         $this->actingAs($user)
             ->postJson("/api/client/servers/$server->uuid/schedules", [])
             ->assertForbidden();
+    }
+
+    /**
+     * Test that the requests of a subuser that is not allowed to create schedules do not
+     * use up the creation limit that everyone else on the server shares.
+     */
+    public function test_subuser_without_permissions_cannot_use_up_the_shared_limit(): void
+    {
+        config()->set('http.rate_limit.default', 2);
+
+        [$user, $server] = $this->generateTestAccount([SubuserPermission::ScheduleRead]);
+
+        $this->actingAs($user)->postJson("/api/client/servers/$server->uuid/schedules", [])->assertForbidden();
+        $this->actingAs($user)->postJson("/api/client/servers/$server->uuid/schedules", [])->assertForbidden();
+        $this->actingAs($user)->postJson("/api/client/servers/$server->uuid/schedules", [])->assertTooManyRequests();
+
+        // Everyone that is allowed to create schedules still shares one limit for the server.
+        [$other] = $this->generateTestAccount();
+        Subuser::factory()->create(['server_id' => $server->id, 'user_id' => $other->id, 'permissions' => [SubuserPermission::ScheduleCreate->value]]);
+
+        $this->actingAs($server->user)->postJson("/api/client/servers/$server->uuid/schedules", [])->assertUnprocessable();
+        $this->actingAs($other)->postJson("/api/client/servers/$server->uuid/schedules", [])->assertUnprocessable();
+        $this->actingAs($server->user)->postJson("/api/client/servers/$server->uuid/schedules", [])->assertTooManyRequests();
     }
 
     public static function permissionsDataProvider(): array

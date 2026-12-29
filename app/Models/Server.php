@@ -7,7 +7,9 @@ use App\Enums\ContainerStatus;
 use App\Enums\ServerResourceType;
 use App\Enums\ServerState;
 use App\Enums\WebhookScope;
+use App\Exceptions\DisplayException;
 use App\Exceptions\Http\Server\ServerStateConflictException;
+use App\Facades\Activity;
 use App\Models\Traits\HasIcon;
 use App\Repositories\Daemon\DaemonServerRepository;
 use App\Services\Subusers\SubuserDeletionService;
@@ -31,6 +33,7 @@ use Illuminate\Notifications\DatabaseNotificationCollection;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Psr\Http\Message\ResponseInterface;
 
@@ -90,6 +93,8 @@ use Psr\Http\Message\ResponseInterface;
  * @property-read int|null $server_variables_count
  * @property-read Collection<int, Subuser> $subusers
  * @property-read int|null $subusers_count
+ * @property-read Collection<int, ServerUserSettings> $userSettings
+ * @property-read int|null $user_settings_count
  * @property-read ServerTransfer|null $transfer
  * @property-read User $user
  * @property-read Collection<int, EggVariable> $variables
@@ -229,13 +234,53 @@ class Server extends Model implements HasAvatar, Validatable
      */
     public function getAllocationMappings(): array
     {
-        if (!$this->allocation) {
+        $allocations = $this->allocations->where('node_id', $this->node_id);
+
+        // Daemon expects a map here, and an empty array would be encoded as a JSON list.
+        if (!$this->allocation || $allocations->isEmpty()) {
             return ['' => []];
         }
 
-        return $this->allocations->where('node_id', $this->node_id)->groupBy('ip')->map(function ($item) {
+        return $allocations->groupBy('ip')->map(function ($item) {
             return $item->pluck('port');
         })->toArray();
+    }
+
+    /**
+     * Releases the given allocations from this server, and moves the primary allocation
+     * to one of the remaining allocations if the primary was released.
+     *
+     * @param  array<int>  $ids
+     * @param  bool  $keepOne  refuse to release the server's last allocation
+     *
+     * @throws DisplayException
+     */
+    public function releaseAllocations(array $ids, bool $keepOne = false): void
+    {
+        DB::transaction(function () use ($ids, $keepOne) {
+            // Lock the server row so concurrent releases see each other's primary changes.
+            $this->allocation_id = static::query()->whereKey($this->id)->lockForUpdate()->value('allocation_id');
+
+            throw_if(
+                $keepOne && $this->allocations()->where('node_id', $this->node_id)->whereNotIn('id', $ids)->doesntExist(),
+                new DisplayException('You cannot delete the last allocation for this server.')
+            );
+
+            $this->allocations()->whereIn('id', $ids)->update(Allocation::RELEASE_ATTRIBUTES);
+            $this->unsetRelation('allocations');
+
+            if (!$this->allocation_id || in_array($this->allocation_id, $ids)) {
+                $this->allocation()->associate($primary = $this->allocations()->where('node_id', $this->node_id)->orderBy('id')->first());
+                $this->save();
+
+                if ($primary) {
+                    Activity::event('server:allocation.primary')
+                        ->subject($this, $primary)
+                        ->property('allocation', $primary->address)
+                        ->log();
+                }
+            }
+        });
     }
 
     public function isInstalled(): bool
@@ -269,6 +314,16 @@ class Server extends Model implements HasAvatar, Validatable
     public function subusers(): HasMany
     {
         return $this->hasMany(Subuser::class, 'server_id', 'id');
+    }
+
+    /**
+     * Gets the per-user settings associated with a server.
+     *
+     * @return HasMany<ServerUserSettings, $this>
+     */
+    public function userSettings(): HasMany
+    {
+        return $this->hasMany(ServerUserSettings::class);
     }
 
     /**
@@ -314,15 +369,36 @@ class Server extends Model implements HasAvatar, Validatable
             ->leftJoin('server_variables', function (JoinClause $join) {
                 // Don't forget to join against the server ID as well since the way we're using this relationship
                 // would actually return all the variables and their values for _all_ servers using that egg,
-                // rather than only the server for this model.
+                // rather than only the server for this model. This also means it can't be eager loaded,
+                // since $this->id is null on the model Laravel builds the eager query from.
                 $join->on('server_variables.variable_id', 'egg_variables.id')
                     ->where('server_variables.server_id', $this->id);
             });
     }
 
+    /** @return HasMany<ServerVariable, $this> */
     public function serverVariables(): HasMany
     {
         return $this->hasMany(ServerVariable::class);
+    }
+
+    /**
+     * Fill the variables relation on many servers from two eager loads, since variables()
+     * joins on the server's own id and can't be eager loaded itself.
+     *
+     * @param  iterable<self>  $servers
+     */
+    public static function loadVariables(iterable $servers): void
+    {
+        $servers = Collection::make($servers)->loadMissing(['egg.variables', 'serverVariables']);
+
+        foreach ($servers as $server) {
+            $values = $server->serverVariables->pluck('variable_value', 'variable_id');
+
+            $server->setRelation('variables', $server->egg->variables->map(
+                fn (EggVariable $variable) => (clone $variable)->setAttribute('server_value', $values->get($variable->id))
+            ));
+        }
     }
 
     public function ensureVariablesExist(): void
@@ -467,11 +543,25 @@ class Server extends Model implements HasAvatar, Validatable
             return ContainerStatus::Missing;
         }
 
-        return cache()->remember("servers.$this->uuid.status", now()->addSeconds(15), function () {
-            // @phpstan-ignore myCustomRules.forbiddenGlobalFunctions
-            $details = app(DaemonServerRepository::class)->setServer($this)->getDetails();
+        $key = "servers.$this->uuid.status";
 
-            return ContainerStatus::tryFrom(Arr::get($details, 'state')) ?? ContainerStatus::Missing;
+        // Not cached: once the node's backoff ends, the next lookup asks the daemon again.
+        if (!cache()->has($key) && $this->node->isUnreachable()) {
+            return ContainerStatus::Missing;
+        }
+
+        return cache()->remember($key, now()->addSeconds(15), function () {
+            // @phpstan-ignore myCustomRules.forbiddenGlobalFunctions
+            $state = app(DaemonServerRepository::class)->setServer($this)->getState();
+
+            if ($state === null) {
+                // The daemon didn't answer, don't wait on it again for every other server on this node.
+                $this->node->markUnreachable();
+
+                return ContainerStatus::Missing;
+            }
+
+            return $state;
         });
     }
 
@@ -484,12 +574,113 @@ class Server extends Model implements HasAvatar, Validatable
             return [];
         }
 
-        return cache()->remember("servers.$this->uuid.resources", now()->addSeconds(15), function () {
+        $key = "servers.$this->uuid.resources";
+
+        // Same backoff as retrieveStatus(): a list of servers on a dead node waits for one timeout, not one per server.
+        if (!cache()->has($key) && $this->node->isUnreachable()) {
+            return [];
+        }
+
+        return cache()->remember($key, now()->addSeconds(15), function () {
             // @phpstan-ignore myCustomRules.forbiddenGlobalFunctions
-            $details = app(DaemonServerRepository::class)->setServer($this)->getDetails();
+            $details = app(DaemonServerRepository::class)->setServer($this)->getDetailsIfAnswered();
+
+            if ($details === null) {
+                $this->node->markUnreachable();
+
+                return [];
+            }
 
             return Arr::get($details, 'utilization', []);
         });
+    }
+
+    /**
+     * Fills the status and resource caches for a page of servers from one daemon request per node,
+     * so rendering a list doesn't wait for a request per row.
+     *
+     * @param  iterable<Server>  $servers
+     */
+    public static function preloadDaemonDetails(iterable $servers): void
+    {
+        /** @var array<int, array{Node, list<string>}> $byNode */
+        $byNode = [];
+
+        foreach ($servers as $server) {
+            $byNode[$server->node_id] ??= [$server->node, []];
+            $byNode[$server->node_id][1][] = $server->uuid;
+        }
+
+        foreach ($byNode as [$node, $uuids]) {
+            // Asking about a single server is cheaper than fetching its whole node.
+            if (count($uuids) === 1 && !cache()->has("nodes.$node->id.server_details")) {
+                continue;
+            }
+
+            static::preloadNodeDaemonDetails($node, $uuids);
+        }
+    }
+
+    /**
+     * Fills the status and resource caches for these servers on one node from the node's server list,
+     * asking the daemon only when that list isn't cached yet.
+     *
+     * @param  list<string>  $uuids
+     */
+    public static function preloadNodeDaemonDetails(Node $node, array $uuids): void
+    {
+        if ($node->isUnderMaintenance() || $node->isUnreachable()) {
+            return;
+        }
+
+        $key = "nodes.$node->id.server_details";
+
+        // Taken before the request, so a slow response doesn't extend how long its data lives.
+        $expiresAt = now()->addSeconds(15);
+
+        /** @var array{expires_at: int, servers: array<string, array{state: ContainerStatus, utilization: array<string, mixed>}>}|null $snapshot */
+        $snapshot = cache()->remember($key, $expiresAt, function () use ($node, $expiresAt) {
+            // A short connect timeout, like single server lookups, so a dead node doesn't hold up the page.
+            // @phpstan-ignore myCustomRules.forbiddenGlobalFunctions
+            $servers = app(DaemonServerRepository::class)->setNode($node)->getAllDetails(connectTimeout: 1);
+
+            return $servers === null ? null : [
+                'expires_at' => $expiresAt->getTimestamp(),
+                'servers' => $servers,
+            ];
+        });
+
+        if ($snapshot === null) {
+            $node->markUnreachable();
+
+            return;
+        }
+
+        // Per server entries expire together with the snapshot they came from. A point in time rather
+        // than a number of seconds, so each write gets what is left, and none happens after it.
+        $expiry = Carbon::createFromTimestamp($snapshot['expires_at']);
+
+        foreach ($uuids as $uuid) {
+            $detail = $snapshot['servers'][$uuid] ?? ['state' => ContainerStatus::Missing, 'utilization' => []];
+
+            // Only seed missing entries: a status pushed by the console or the daemon can be
+            // newer than this snapshot, and must not be replaced by it.
+            cache()->add("servers.$uuid.resources", $detail['utilization'], $expiry);
+
+            cache()->add("servers.$uuid.status", $detail['state'], $expiry);
+        }
+    }
+
+    /**
+     * Drops the cached status and usage, e.g. after a power action, so the next lookup asks the daemon again.
+     */
+    public function forgetStatus(): void
+    {
+        // A preload already holding older node details could put an old status back for a moment, but
+        // the daemon pushes every state change (see ServerContainersController), which replaces it.
+        cache()->forget("servers.$this->uuid.status");
+        cache()->forget("servers.$this->uuid.resources");
+        cache()->forget("nodes.$this->node_id.server_details");
     }
 
     public function formatResource(ServerResourceType $resourceType, int $precision = 2): string
@@ -530,5 +721,31 @@ class Server extends Model implements HasAvatar, Validatable
     public function getFilamentAvatarUrl(): ?string
     {
         return $this->icon ?? $this->egg->icon;
+    }
+
+    public function getSftpUrl(?string $username = null, ?string $directory = null): string
+    {
+        $username ??= user()?->username;
+
+        if (!is_null($directory)) {
+            $directory = explode('/', trim($directory, '/'));
+            $directory = array_map(fn (string $part) => rawurlencode($part), $directory);
+            $directory = '/' . implode('/', $directory);
+
+            // SFTP clients only treat a URL path as a directory when it ends with a
+            // slash, otherwise they prompt to download the path as a file instead of
+            // opening it. See #2577.
+            if ($directory !== '/') {
+                $directory .= '/';
+            }
+        }
+
+        if ($directory === '/') {
+            $directory = null;
+        }
+
+        $fqdn = $this->node->daemon_sftp_alias ?? $this->node->fqdn;
+
+        return 'sftp://' . rawurlencode($username) . '.' . $this->uuid_short . '@' . $fqdn . ':' . $this->node->daemon_sftp . $directory;
     }
 }

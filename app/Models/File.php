@@ -66,11 +66,13 @@ class File extends Model
         'application/zip', // .zip
     ];
 
-    protected static Server $server;
+    protected static ?Server $server = null;
 
     protected static string $path;
 
     protected static ?string $searchTerm;
+
+    protected static ?string $loadedFor = null;
 
     /** @var array<string, array<string, string|Closure|null>> */
     protected static array $customSpecialFiles = [];
@@ -104,6 +106,27 @@ class File extends Model
         self::$path = $path;
         self::$searchTerm = $searchTerm;
 
+        return self::listing(implode('|', [$server->id, $path, $searchTerm ?? '']));
+    }
+
+    /**
+     * An empty listing that never contacts a node, such as for a table that has not loaded yet.
+     */
+    public static function none(): Builder
+    {
+        self::$server = null;
+
+        return self::listing('none');
+    }
+
+    private static function listing(string $key): Builder
+    {
+        // Sushi loads the rows once, when the model boots. Boot it again when the listing it holds is for something else.
+        if (self::$loadedFor !== $key) {
+            unset(static::$booted[static::class], static::$bootedCallbacks[static::class], static::$globalScopes[static::class]);
+            self::$loadedFor = $key;
+        }
+
         return self::query();
     }
 
@@ -114,7 +137,7 @@ class File extends Model
 
     public function isImage(): bool
     {
-        return preg_match('/^image\/(?!svg\+xml)/', $this->mime_type);
+        return preg_match('/^image\/(?!svg\+xml)/', $this->mime_type) === 1;
     }
 
     public function getIcon(): BackedEnum
@@ -143,7 +166,7 @@ class File extends Model
         return $this->is_file && !in_array($this->mime_type, ['application/java-archive', 'application/octet-stream', 'inode/directory']);
     }
 
-    public function server(): Server
+    public function server(): ?Server
     {
         return self::$server;
     }
@@ -202,7 +225,8 @@ class File extends Model
             $fileRepository = (new DaemonFileRepository())->setServer(self::$server);
 
             if (!is_null(self::$searchTerm)) {
-                $contents = cache()->remember('file_search_' . self::$path . '_' . self::$searchTerm, now()->addMinute(), fn () => $fileRepository->search(self::$searchTerm, self::$path));
+                $key = 'servers.' . self::$server->uuid . '.file_search.' . md5(self::$path . "\0" . self::$searchTerm);
+                $contents = cache()->remember($key, now()->addMinute(), fn () => $fileRepository->search(self::$searchTerm, self::$path));
             } else {
                 $contents = $fileRepository->getDirectory(self::$path ?? '/');
             }
@@ -229,7 +253,7 @@ class File extends Model
             $rowCount = count($rows);
             $limit = 999;
             if ($rowCount > $limit) {
-                $this->sushiInsertChunkSize = min(floor($limit / count($this->getSchema())), $rowCount);
+                $this->sushiInsertChunkSize = min(intdiv($limit, count($this->getSchema())), $rowCount);
             }
 
             return $rows;
